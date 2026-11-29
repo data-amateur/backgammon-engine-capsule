@@ -129,12 +129,12 @@ function createIframe() {
   return iframe;
 }
 
-function request(port, requestId, method, payload) {
+function request(port, requestId, method, payload, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
     const timeoutId = setTimeout(() => {
       pending.delete(requestId);
       reject(new Error(`${method} timed out`));
-    }, 10_000);
+    }, timeoutMs);
     pending.set(requestId, {
       resolve: (message) => {
         clearTimeout(timeoutId);
@@ -417,10 +417,70 @@ async function runRealEngine() {
   status.textContent = "done";
 }
 
-const assetRetry = new URLSearchParams(window.location.search).has(
-  "asset-retry",
-);
-(assetRetry ? runAssetRetry() : runRealEngine()).catch((error) => {
+async function runBearoffLoad() {
+  const { channel, iframe } = await connect();
+  const helloResult = await hello(channel.port1, "request:bearoff-hello");
+  const bearoffBoard = createBoard([
+    [1, 2, 0],
+    [0, 1, 0],
+    [22, 0, 3],
+  ]);
+  bearoffBoard.borneOff = { white: 12, black: 12 };
+  const bearoffCubeRequest = {
+    schemaVersion: 1,
+    actor: "white",
+    role: "offer",
+    recordedAction: "double",
+    position: createPosition(
+      "position:bearoff-cube",
+      "before-roll",
+      bearoffBoard,
+      [],
+    ),
+    profile: "quick-0ply-v1",
+    timeMs: 10_000,
+  };
+  const heuristicCube = await request(
+    channel.port1,
+    "request:bearoff-heuristic-cube",
+    "analyze-cube",
+    bearoffCubeRequest,
+  );
+  const loadBearoff = await request(
+    channel.port1,
+    "request:bearoff-load",
+    "load-bearoff",
+    {
+      schemaVersion: 1,
+      database: "gnubg-os0-ts0-1.08.003",
+    },
+    30_000,
+  );
+  const exactCube = await request(
+    channel.port1,
+    "request:bearoff-exact-cube",
+    "analyze-cube",
+    bearoffCubeRequest,
+  );
+
+  window.capsuleTestResults = {
+    hello: helloResult,
+    heuristicCube,
+    loadBearoff,
+    exactCube,
+    sandbox: iframe.getAttribute("sandbox"),
+    credentialless: iframe.hasAttribute("credentialless"),
+  };
+  status.textContent = "done";
+}
+
+const params = new URLSearchParams(window.location.search);
+const runner = params.has("asset-retry")
+  ? runAssetRetry
+  : params.has("bearoff")
+    ? runBearoffLoad
+    : runRealEngine;
+runner().catch((error) => {
   window.capsuleTestError =
     error instanceof Error ? error.message : String(error);
   status.textContent = "failed";

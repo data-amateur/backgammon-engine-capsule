@@ -5,6 +5,7 @@ import type {
   BepAnalysisCapabilities,
   BepAnalyzeCheckerResult,
   BepAnalyzeCubeResult,
+  BepLoadBearoffResult,
 } from "../../src/protocol/types";
 
 interface EngineMetadata {
@@ -113,8 +114,34 @@ interface AssetRetryResults {
   readonly credentialless: boolean;
 }
 
+interface BearoffLoadResults {
+  readonly hello: {
+    readonly kind: string;
+    readonly payload: {
+      readonly metadata: EngineMetadata;
+    };
+  };
+  readonly heuristicCube: {
+    readonly kind: string;
+    readonly payload: BepAnalyzeCubeResult;
+  };
+  readonly loadBearoff: {
+    readonly kind: string;
+    readonly payload: BepLoadBearoffResult;
+  };
+  readonly exactCube: {
+    readonly kind: string;
+    readonly payload: BepAnalyzeCubeResult;
+  };
+  readonly sandbox: string | null;
+  readonly credentialless: boolean;
+}
+
 const isEngineAsset = (url: string): boolean =>
   /\/gnubg-wasm\.(?:mjs|wasm|data)$/u.test(url);
+
+const isBearoffAsset = (url: string): boolean =>
+  /\/gnubg_(?:os|ts)0\.bd$/u.test(url);
 
 test("runs real GNUbg over BEP v1 in an opaque sandbox", async ({
   page,
@@ -498,6 +525,94 @@ test("recreates a fresh module after a real WASM asset failure", async ({
   ).toBeGreaterThanOrEqual(2);
   expect(results.sandbox).toBe("allow-scripts");
   expect(results.credentialless).toBe(true);
+});
+
+test("loads optional bearoff databases on demand inside the opaque sandbox", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const bearoffAssetUrls = new Set<string>();
+  const consoleErrors: string[] = [];
+  page.on("request", (assetRequest) => {
+    if (isBearoffAsset(assetRequest.url())) {
+      bearoffAssetUrls.add(assetRequest.url());
+    }
+  });
+  page.on("console", (message) => {
+    if (message.type() === "error") {
+      consoleErrors.push(message.text());
+    }
+  });
+
+  await page.goto("/?bearoff=1");
+  await expect(page.locator("#status")).toHaveText("done", {
+    timeout: 60_000,
+  });
+
+  const error = await page.evaluate(() =>
+    Reflect.get(window, "capsuleTestError"),
+  );
+  expect(error).toBeUndefined();
+  const results = await page.evaluate(
+    () => Reflect.get(window, "capsuleTestResults") as BearoffLoadResults,
+  );
+
+  expect(results.sandbox).toBe("allow-scripts");
+  expect(results.credentialless).toBe(true);
+  expect(results.hello.kind).toBe("bep.result");
+  expect(
+    results.hello.payload.metadata.capabilities.analysis?.bearoffDatabases
+      ?.loaded,
+  ).toBe(false);
+  expect(results.heuristicCube.kind).toBe("bep.result");
+  expect(results.heuristicCube.payload.provenance.bearoff).toBe(
+    "gnubg-heuristic-1.08.003-no-database",
+  );
+  expect(results.loadBearoff.kind, JSON.stringify(results.loadBearoff)).toBe(
+    "bep.result",
+  );
+  expect(results.loadBearoff.payload.loaded).toBe(true);
+  expect(
+    results.loadBearoff.payload.metadata.capabilities.analysis?.bearoffDatabases
+      ?.loaded,
+  ).toBe(true);
+  expect(
+    results.loadBearoff.payload.metadata.capabilities.analysis?.quickProvenance
+      ?.bearoff,
+  ).toBe("gnubg-os0-ts0-1.08.003");
+  expect(results.exactCube.kind).toBe("bep.result");
+  expect(results.exactCube.payload.provenance.bearoff).toBe(
+    "gnubg-os0-ts0-1.08.003",
+  );
+  // This 6x6 bearoff cube position shifts from ~0.9043 (heuristic) to ~0.7608
+  // with the exact two-sided cubeful database, proving the DB is active in WASM.
+  expect(results.exactCube.payload.noDoubleEquity).not.toBeCloseTo(
+    results.heuristicCube.payload.noDoubleEquity,
+    2,
+  );
+  expect(consoleErrors).toEqual([]);
+
+  const requestedBearoff = [...bearoffAssetUrls];
+  expect(requestedBearoff.some((url) => url.endsWith("gnubg_os0.bd"))).toBe(
+    true,
+  );
+  expect(requestedBearoff.some((url) => url.endsWith("gnubg_ts0.bd"))).toBe(
+    true,
+  );
+  for (const assetUrl of requestedBearoff) {
+    const response = await request.get(assetUrl);
+    expect(response.ok(), assetUrl).toBe(true);
+    expect(response.headers()["access-control-allow-origin"], assetUrl).toBe(
+      "*",
+    );
+    expect(response.headers()["cross-origin-resource-policy"], assetUrl).toBe(
+      "cross-origin",
+    );
+    expect(response.headers()["cache-control"], assetUrl).toBe(
+      "public, max-age=31536000, immutable",
+    );
+  }
 });
 
 test("serves the capsule with restrictive security headers", async ({

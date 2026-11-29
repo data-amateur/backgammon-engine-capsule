@@ -16,6 +16,7 @@ import {
   GNUBG_ENGINE_METADATA,
   GnubgEngine,
   GnubgEngineError,
+  sha256HexFallback,
   type GnubgAssetUrls,
   type GnubgModuleFactory,
   type GnubgWasmModule,
@@ -1354,6 +1355,69 @@ describe("optional bearoff database loading", () => {
       engine.dispose();
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("matches NIST/Node SHA-256 vectors in the pure-JS fallback across block boundaries", () => {
+    const encoder = new TextEncoder();
+    expect(sha256HexFallback(new Uint8Array(0))).toBe(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    expect(sha256HexFallback(encoder.encode("abc"))).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    expect(
+      sha256HexFallback(
+        encoder.encode("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+      ),
+    ).toBe("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    for (const length of [1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 200_003]) {
+      const padded = new Uint8Array(length + 7);
+      for (let i = 0; i < padded.length; i += 1) {
+        padded[i] = (i * 131 + 17) & 0xff;
+      }
+      const slice = padded.subarray(3, 3 + length);
+      const expected = createHash("sha256").update(slice).digest("hex");
+      expect(sha256HexFallback(slice)).toBe(expected);
+    }
+  });
+
+  it("verifies bearoff SHA-256 without crypto.subtle (opaque-origin sandboxed Blob Worker)", async () => {
+    const originalCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", {
+      getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto),
+      subtle: undefined,
+    });
+    try {
+      const ok = await createBearoffEngine({ bearoff: validBearoffAssets });
+      const loaded = await ok.engine.loadBearoff({
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      });
+      expect(loaded.loaded).toBe(true);
+      expect(loaded.metadata.capabilities.analysis?.bearoffDatabases?.loaded).toBe(true);
+      ok.engine.dispose();
+
+      const tampered = await createBearoffEngine({
+        bearoff: validBearoffAssets,
+        fetcher: async (url) =>
+          url.endsWith("gnubg_os0.bd")
+            ? new Uint8Array([99, 2, 3, 4, 5, 6, 7, 8])
+            : tsData.slice(),
+      });
+      await expect(
+        tampered.engine.loadBearoff({
+          schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+          database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+        }),
+      ).rejects.toMatchObject({
+        bepError: { code: "asset-load-failed", retryable: true },
+        fatal: false,
+      });
+      tampered.engine.dispose();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });
