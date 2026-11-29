@@ -319,6 +319,10 @@ export interface BepAnalysisCapabilities {
  * - Hosts enforcing bearoff provenance should treat retryable
  *   `asset-load-failed` on analysis as a downgrade signal to dispose and
  *   re-handshake rather than marking the decision permanently failed.
+ * - Replacement-worker bearoff preloading is a warm-cache optimization; on a
+ *   cold cache it may outlast a single analysis request's host timeout, in
+ *   which case the host disposes and re-handshakes with an explicit
+ *   `load-bearoff` using the full `BEP_RUNTIME_LIMITS.maxTimeMs` budget.
  */
 export interface BepLoadBearoffRequest {
   readonly schemaVersion: typeof BEP_ANALYSIS_SCHEMA_VERSION;

@@ -171,8 +171,12 @@ test("runs real GNUbg over BEP v1 in an opaque sandbox", async ({
     capabilities: {
       analysis: {
         schemaVersions: [1],
-        methods: ["analyze-checker", "analyze-cube"],
+        methods: ["analyze-checker", "analyze-cube", "load-bearoff"],
         profiles: ["quick-0ply-v1", "deep-2ply-v1"],
+        bearoffDatabases: {
+          id: "gnubg-os0-ts0-1.08.003",
+          loaded: false,
+        },
       },
     },
   });

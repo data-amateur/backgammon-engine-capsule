@@ -1231,7 +1231,11 @@ describe("CapsuleController", () => {
         expect.objectContaining({
           kind: "bep.error",
           requestId: timedOutReq.requestId,
-          error: expect.objectContaining({ code: "timeout", retryable: true }),
+          error: expect.objectContaining({
+            code: "timeout",
+            retryable: true,
+            details: { bearoffDowngraded: true },
+          }),
         }),
       ),
     );

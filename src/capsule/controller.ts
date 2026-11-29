@@ -312,6 +312,8 @@ export class CapsuleController {
             this.resetMetadataBearoffToHeuristic();
             if (!notifiedWaitingAnalysis) {
               this.bearoffDowngradePending = downgradedError;
+            } else {
+              throw new WorkerRuntimeStartupError(downgradedError, error);
             }
           }
         }
