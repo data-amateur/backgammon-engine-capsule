@@ -1,9 +1,14 @@
 import {
   BEP_ANALYSIS_SCHEMA_VERSION,
   BEP_ANALYSIS_LIMITS,
+  BEP_GNUBG_BEAROFF_DATABASE_ID,
+  BEP_GNUBG_BEAROFF_HEURISTIC_ID,
   type BepAnalysisMethod,
   type BepAnalysisProfile,
   type BepAnalysisCapabilities,
+  type BepBearoffDatabaseCapability,
+  type BepBearoffId,
+  type BepBearoffProvenance,
   type BepAnalysisRequest,
   type BepAnalysisCandidate,
   type BepAnalysisProvenance,
@@ -11,6 +16,8 @@ import {
   type BepAnalyzeCheckerResult,
   type BepAnalyzeCubeRequest,
   type BepAnalyzeCubeResult,
+  type BepLoadBearoffRequest,
+  type BepLoadBearoffResult,
   BEP_PROTOCOL,
   BEP_RUNTIME_LIMITS,
   BEP_VERSION,
@@ -542,6 +549,31 @@ function isUniqueList<T>(value: unknown, item: (entry: unknown) => entry is T): 
     new Set(value).size === value.length;
 }
 
+function isBearoffId(value: unknown): value is BepBearoffId {
+  return value === BEP_GNUBG_BEAROFF_DATABASE_ID;
+}
+
+function isBearoffProvenance(value: unknown): value is BepBearoffProvenance {
+  return value === BEP_GNUBG_BEAROFF_HEURISTIC_ID || isBearoffId(value);
+}
+
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isBearoffDatabaseCapability(
+  value: unknown,
+): value is BepBearoffDatabaseCapability {
+  return isRecord(value) &&
+    isBearoffId(value.id) &&
+    typeof value.loaded === "boolean" &&
+    isPositiveInteger(value.approximateDownloadBytes) &&
+    (value.approximateTransferBytes === undefined ||
+      isPositiveInteger(value.approximateTransferBytes)) &&
+    isSha256Hex(value.oneSidedSha256) &&
+    isSha256Hex(value.twoSidedSha256);
+}
+
 /**
  * The analysis block is an optional extension of the gameplay handshake. Unknown
  * entries are tolerated so a newer capsule cannot invalidate gameplay; provenance
@@ -559,7 +591,9 @@ function isAnalysisCapabilities(value: unknown): value is BepAnalysisCapabilitie
     (value.deepProvenance === undefined ||
       (isBepAnalysisProvenance(value.deepProvenance) &&
         value.deepProvenance.effectiveProfile === "deep-2ply-v1" &&
-        value.profiles.includes("deep-2ply-v1")));
+        value.profiles.includes("deep-2ply-v1"))) &&
+    (value.bearoffDatabases === undefined ||
+      isBearoffDatabaseCapability(value.bearoffDatabases));
 }
 
 export function hasBepAnalysisCapability(
@@ -571,6 +605,49 @@ export function hasBepAnalysisCapability(
   return capability !== undefined &&
     capability.schemaVersions.includes(BEP_ANALYSIS_SCHEMA_VERSION) &&
     capability.methods.includes(method) && capability.profiles.includes(profile);
+}
+
+export function hasBepBearoffCapability(
+  metadata: BepEngineMetadata,
+): boolean {
+  const capability = metadata.capabilities.analysis;
+  return capability !== undefined &&
+    capability.schemaVersions.includes(BEP_ANALYSIS_SCHEMA_VERSION) &&
+    capability.methods.includes("load-bearoff") &&
+    capability.bearoffDatabases !== undefined;
+}
+
+export function isBepLoadBearoffRequest(
+  value: unknown,
+): value is BepLoadBearoffRequest {
+  return isRecord(value) &&
+    value.schemaVersion === BEP_ANALYSIS_SCHEMA_VERSION &&
+    isBearoffId(value.database);
+}
+
+export function isBepLoadBearoffResult(
+  value: unknown,
+): value is BepLoadBearoffResult {
+  return isRecord(value) &&
+    value.schemaVersion === BEP_ANALYSIS_SCHEMA_VERSION &&
+    isBearoffId(value.database) &&
+    value.loaded === true &&
+    isFiniteNumber(value.elapsedMs) &&
+    value.elapsedMs >= 0 &&
+    isEngineMetadata(value.metadata) &&
+    value.metadata.capabilities.analysis?.bearoffDatabases?.id === value.database &&
+    value.metadata.capabilities.analysis.bearoffDatabases.loaded === true &&
+    (value.metadata.capabilities.analysis.quickProvenance === undefined ||
+      value.metadata.capabilities.analysis.quickProvenance.bearoff === value.database) &&
+    (value.metadata.capabilities.analysis.deepProvenance === undefined ||
+      value.metadata.capabilities.analysis.deepProvenance.bearoff === value.database);
+}
+
+export function bepLoadBearoffMatchesRequest(
+  request: BepLoadBearoffRequest,
+  result: BepLoadBearoffResult,
+): boolean {
+  return isBepLoadBearoffResult(result) && result.database === request.database;
 }
 
 function isAnalysisRequest(value: unknown): value is BepAnalysisRequest {
@@ -626,7 +703,7 @@ export function isBepAnalysisProvenance(value: unknown): value is BepAnalysisPro
     typeof value.weightsSha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.weightsSha256) ||
     !isBepIdentifier(value.matchEquityTableId) ||
     typeof value.matchEquitySha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.matchEquitySha256) ||
-    value.bearoff !== "gnubg-heuristic-1.08.003-no-database" ||
+    !isBearoffProvenance(value.bearoff) ||
     !isBepAnalysisProfile(value.requestedProfile) ||
     value.effectiveProfile !== value.requestedProfile ||
     value.cubeful !== true || value.deterministic !== true || value.noise !== 0 ||
@@ -1014,7 +1091,8 @@ export const isBepChannelConnectMessage = (
 
 export const isBepMethod = (value: unknown): value is BepMethod =>
   value === "hello" || value === "choose-turn" || value === "decide-cube" ||
-  value === "analyze-checker" || value === "analyze-cube";
+  value === "analyze-checker" || value === "analyze-cube" ||
+  value === "load-bearoff";
 
 const isRequestPayload = (method: BepMethod, payload: unknown): boolean => {
   switch (method) {
@@ -1028,6 +1106,8 @@ const isRequestPayload = (method: BepMethod, payload: unknown): boolean => {
       return isBepAnalyzeCheckerRequest(payload);
     case "analyze-cube":
       return isBepAnalyzeCubeRequest(payload);
+    case "load-bearoff":
+      return isBepLoadBearoffRequest(payload);
   }
 };
 
@@ -1043,6 +1123,8 @@ const isResultPayload = (method: BepMethod, payload: unknown): boolean => {
       return isBepAnalyzeCheckerResult(payload);
     case "analyze-cube":
       return isBepAnalyzeCubeResult(payload);
+    case "load-bearoff":
+      return isBepLoadBearoffResult(payload);
   }
 };
 

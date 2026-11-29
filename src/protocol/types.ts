@@ -271,6 +271,22 @@ export const BEP_ANALYSIS_LIMITS = {
 
 export type BepAnalysisMethod = "analyze-checker" | "analyze-cube";
 export type BepAnalysisProfile = "quick-0ply-v1" | "deep-2ply-v1";
+export const BEP_GNUBG_BEAROFF_DATABASE_ID = "gnubg-os0-ts0-1.08.003" as const;
+export const BEP_GNUBG_BEAROFF_HEURISTIC_ID =
+  "gnubg-heuristic-1.08.003-no-database" as const;
+export type BepBearoffId = typeof BEP_GNUBG_BEAROFF_DATABASE_ID;
+export type BepBearoffProvenance =
+  | typeof BEP_GNUBG_BEAROFF_HEURISTIC_ID
+  | BepBearoffId;
+
+export interface BepBearoffDatabaseCapability {
+  readonly id: BepBearoffId;
+  readonly loaded: boolean;
+  readonly approximateDownloadBytes: number;
+  readonly approximateTransferBytes?: number;
+  readonly oneSidedSha256: string;
+  readonly twoSidedSha256: string;
+}
 
 export interface BepAnalysisCapabilities {
   /**
@@ -284,6 +300,37 @@ export interface BepAnalysisCapabilities {
   readonly quickProvenance?: BepAnalysisProvenance;
   /** Exact completed Deeper profile; independent of gameplay strength presets. */
   readonly deepProvenance?: BepAnalysisProvenance;
+  /** Optional on-demand bearoff database bundle advertised by the capsule. */
+  readonly bearoffDatabases?: BepBearoffDatabaseCapability;
+}
+
+/**
+ * Loads optional GNUbg bearoff databases into this capsule instance.
+ *
+ * Cross-session & preload recovery contract:
+ * - Bearoff tables are process-wide in GNUbg, so hosts wanting strict isolation
+ *   between gameplay and bearoff-enabled analysis should use separate sessions.
+ * - If a replacement worker is started after a prior `load-bearoff` succeeded
+ *   and bearoff preloading fails non-fatally, the capsule downgrades to
+ *   heuristic mode (`loaded: false`, heuristic provenance), notifies queued or
+ *   subsequent `analyze-checker` / `analyze-cube` requests with a retryable
+ *   `asset-load-failed` (or `timeout`) error (`details.bearoffDowngraded: true`),
+ *   and clears the pending downgrade notice on `hello` or `load-bearoff`.
+ * - Hosts enforcing bearoff provenance should treat retryable
+ *   `asset-load-failed` on analysis as a downgrade signal to dispose and
+ *   re-handshake rather than marking the decision permanently failed.
+ */
+export interface BepLoadBearoffRequest {
+  readonly schemaVersion: typeof BEP_ANALYSIS_SCHEMA_VERSION;
+  readonly database: BepBearoffId;
+}
+
+export interface BepLoadBearoffResult {
+  readonly schemaVersion: typeof BEP_ANALYSIS_SCHEMA_VERSION;
+  readonly database: BepBearoffId;
+  readonly loaded: true;
+  readonly elapsedMs: number;
+  readonly metadata: BepEngineMetadata;
 }
 
 export interface BepAnalysisRequest {
@@ -329,7 +376,7 @@ export interface BepAnalysisProvenance {
   readonly weightsSha256: string;
   readonly matchEquityTableId: string;
   readonly matchEquitySha256: string;
-  readonly bearoff: "gnubg-heuristic-1.08.003-no-database";
+  readonly bearoff: BepBearoffProvenance;
   readonly requestedProfile: BepAnalysisProfile;
   readonly effectiveProfile: BepAnalysisProfile;
   readonly depth: 0 | 2;
@@ -388,7 +435,12 @@ export interface BepAnalyzeCubeResult {
   readonly provenance: BepAnalysisProvenance;
 }
 
-export type BepMethod = "hello" | "choose-turn" | "decide-cube" | BepAnalysisMethod;
+export type BepMethod =
+  | "hello"
+  | "choose-turn"
+  | "decide-cube"
+  | BepAnalysisMethod
+  | "load-bearoff";
 
 export interface BepMethodPayloads {
   readonly "analyze-checker": {
@@ -398,6 +450,10 @@ export interface BepMethodPayloads {
   readonly "analyze-cube": {
     readonly request: BepAnalyzeCubeRequest;
     readonly result: BepAnalyzeCubeResult;
+  };
+  readonly "load-bearoff": {
+    readonly request: BepLoadBearoffRequest;
+    readonly result: BepLoadBearoffResult;
   };
   readonly hello: {
     readonly request: BepHelloRequest;

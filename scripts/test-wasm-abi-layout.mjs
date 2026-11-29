@@ -105,6 +105,7 @@ run(compiler, [
 for (const scenario of [
   "lifecycle-success",
   "analysis-boundaries",
+  "bearoff-boundaries",
   "init-failure",
   "decision-failures",
   "malformed-init-output",

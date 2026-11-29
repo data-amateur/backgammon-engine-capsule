@@ -135,6 +135,39 @@ bgc_engine_create(const char *weights_path,
     return BGC_STATUS_OK;
 }
 
+static unsigned int fake_bearoff_calls;
+static int fake_bearoff_should_fail;
+static char fake_bearoff_os_path[BGC_WASM_MAX_PATH_BYTES + 1u];
+static char fake_bearoff_ts_path[BGC_WASM_MAX_PATH_BYTES + 1u];
+
+bgc_status
+bgc_engine_load_bearoff(bgc_engine *engine,
+                        const char *one_sided_path,
+                        const char *two_sided_path,
+                        bgc_error *error)
+{
+    fake_bearoff_calls++;
+    fake_expect(engine == &fake_engine, "bearoff load receives initialized engine");
+    fake_expect(one_sided_path != NULL && one_sided_path[0] != '\0',
+                "one-sided bearoff path is required");
+    fake_expect(two_sided_path != NULL && two_sided_path[0] != '\0',
+                "two-sided bearoff path is required");
+    if (one_sided_path) {
+        (void) snprintf(fake_bearoff_os_path, sizeof(fake_bearoff_os_path),
+                        "%s", one_sided_path);
+    }
+    if (two_sided_path) {
+        (void) snprintf(fake_bearoff_ts_path, sizeof(fake_bearoff_ts_path),
+                        "%s", two_sided_path);
+    }
+    if (fake_bearoff_should_fail) {
+        set_fake_error(error, "fake bearoff load failed");
+        return BGC_STATUS_INITIALIZATION_FAILED;
+    }
+    clear_fake_error(error);
+    return BGC_STATUS_OK;
+}
+
 static unsigned int fake_analysis_calls;
 static int fake_analysis_corruption;
 
@@ -1446,13 +1479,149 @@ scenario_analysis_boundaries(void)
     return 0;
 }
 
+static void
+prepare_bearoff_request(uint8_t *arena, const char *os_path, const char *ts_path)
+{
+    bgc_wasm_init_request_v1 *request;
+    const uint32_t os_len = (uint32_t) strlen(os_path);
+    const uint32_t ts_len = (uint32_t) strlen(ts_path);
+    memset(arena, 0, TEST_ARENA_SIZE);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->header.abi_version = BGC_WASM_ABI_VERSION;
+    request->header.byte_size = (uint32_t) sizeof(*request);
+    request->weights_path_offset = INIT_WEIGHTS_OFFSET;
+    request->weights_path_length = os_len;
+    request->match_equity_path_offset = INIT_MATCH_EQUITY_OFFSET;
+    request->match_equity_path_length = ts_len;
+    memcpy(arena + INIT_WEIGHTS_OFFSET, os_path, os_len);
+    memcpy(arena + INIT_MATCH_EQUITY_OFFSET, ts_path, ts_len);
+}
+
+static int
+scenario_bearoff_boundaries(void)
+{
+    static const char OS_PATH[] = "/gnubg/gnubg_os0.bd";
+    static const char TS_PATH[] = "/gnubg/gnubg_ts0.bd";
+    uint8_t *arena = bgc_wasm_alloc(TEST_ARENA_SIZE);
+    bgc_wasm_init_request_v1 *request;
+    CHECK(arena != NULL);
+
+    /* Calling before init must return NOT_READY without invoking adapter. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_NOT_READY);
+    CHECK(fake_bearoff_calls == 0u);
+
+    CHECK(initialize_successfully(arena) == BGC_WASM_STATUS_OK);
+
+    /* Bad header abi_version or byte_size is rejected before adapter. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->header.abi_version = BGC_WASM_ABI_VERSION + 1u;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_UNSUPPORTED);
+    CHECK(fake_bearoff_calls == 0u);
+
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->header.byte_size = (uint32_t) sizeof(*request) - 4u;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    /* Non-zero reserved fields are rejected before adapter. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->reserved[0] = 1u;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    /* Over-long path (> BGC_WASM_MAX_PATH_BYTES) is rejected before adapter. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->weights_path_offset = 1024u;
+    request->weights_path_length = BGC_WASM_MAX_PATH_BYTES + 1u;
+    memset(arena + 1024u, 'a', BGC_WASM_MAX_PATH_BYTES + 1u);
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    /* Out-of-range offsets are rejected before adapter. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->weights_path_offset = TEST_ARENA_SIZE - 2u;
+    request->weights_path_length = 8u;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    /* Overlapping path ranges (with each other, request, or error) are rejected. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->match_equity_path_offset = INIT_WEIGHTS_OFFSET + 4u;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->weights_path_offset = INIT_REQUEST_OFFSET;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    request = (bgc_wasm_init_request_v1 *) (void *) (arena + INIT_REQUEST_OFFSET);
+    request->match_equity_path_offset = INIT_ERROR_OFFSET;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    /* Invalid UTF-8 path is rejected before adapter. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    arena[INIT_WEIGHTS_OFFSET] = 0xffu;
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INVALID_ARGUMENT);
+    CHECK(fake_bearoff_calls == 0u);
+
+    /* Adapter failure propagates status and error message cleanly without terminating engine. */
+    fake_bearoff_should_fail = 1;
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_INITIALIZATION_FAILED);
+    CHECK(fake_bearoff_calls == 1u);
+    CHECK(strcmp((const char *) (arena + INIT_ERROR_OFFSET),
+                 "fake bearoff load failed") == 0);
+    fake_bearoff_should_fail = 0;
+
+    /* Valid request invokes adapter with exact NUL-terminated paths. */
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_OK);
+    CHECK(fake_bearoff_calls == 2u);
+    CHECK(strcmp(fake_bearoff_os_path, OS_PATH) == 0);
+    CHECK(strcmp(fake_bearoff_ts_path, TS_PATH) == 0);
+    CHECK(fake_assertion_failures == 0u);
+
+    /* Calling after dispose returns NOT_READY. */
+    bgc_wasm_dispose();
+    prepare_bearoff_request(arena, OS_PATH, TS_PATH);
+    CHECK(bgc_wasm_load_bearoff(arena, TEST_ARENA_SIZE, INIT_REQUEST_OFFSET,
+                                INIT_ERROR_OFFSET) == BGC_WASM_STATUS_NOT_READY);
+    CHECK(fake_bearoff_calls == 2u);
+
+    bgc_wasm_free(arena);
+    return 0;
+}
+
 int
 main(const int argc, char **argv)
 {
     if (argc != 2) {
         fprintf(stderr,
-                "usage: %s lifecycle-success|init-failure|"
-                "decision-failures|malformed-init-output|"
+                "usage: %s lifecycle-success|analysis-boundaries|bearoff-boundaries|"
+                "init-failure|decision-failures|malformed-init-output|"
                 "malformed-choose-output|malformed-cube-output|"
                 "strength-conversion|wire-validation|dispose-before-init\n",
                 argv[0]);
@@ -1462,6 +1631,8 @@ main(const int argc, char **argv)
         return scenario_lifecycle_success();
     if (strcmp(argv[1], "analysis-boundaries") == 0)
         return scenario_analysis_boundaries();
+    if (strcmp(argv[1], "bearoff-boundaries") == 0)
+        return scenario_bearoff_boundaries();
     if (strcmp(argv[1], "init-failure") == 0)
         return scenario_init_failure_is_terminal();
     if (strcmp(argv[1], "decision-failures") == 0)

@@ -816,6 +816,55 @@ bgc_engine_create(const char *weights_path,
 }
 
 bgc_status
+bgc_engine_load_bearoff(bgc_engine *engine,
+                        const char *one_sided_path,
+                        const char *two_sided_path,
+                        bgc_error *error)
+{
+    bearoffcontext *new_pbc1;
+    bearoffcontext *new_pbc2;
+
+    clear_error(error);
+    if (!engine || !engine->ready || runtime_state != BGC_RUNTIME_ACTIVE)
+        return fail(error, BGC_STATUS_NOT_READY, "GNUbg engine is not ready");
+    if (!file_is_readable(one_sided_path))
+        return fail(error, BGC_STATUS_INITIALIZATION_FAILED,
+                    "GNUbg one-sided bearoff database file is not readable");
+    if (!file_is_readable(two_sided_path))
+        return fail(error, BGC_STATUS_INITIALIZATION_FAILED,
+                    "GNUbg two-sided bearoff database file is not readable");
+
+    new_pbc1 = BearoffInit(
+        one_sided_path, BO_IN_MEMORY | BO_MUST_BE_ONE_SIDED, NULL);
+    if (!new_pbc1 || !new_pbc1->p ||
+        new_pbc1->nPoints != 6u || new_pbc1->nChequers != 15u) {
+        if (new_pbc1)
+            BearoffClose(new_pbc1);
+        return fail(error, BGC_STATUS_INITIALIZATION_FAILED,
+                    "could not load GNUbg 6-point 15-checker one-sided bearoff database");
+    }
+
+    new_pbc2 = BearoffInit(
+        two_sided_path, BO_IN_MEMORY | BO_MUST_BE_TWO_SIDED, NULL);
+    if (!new_pbc2 || !new_pbc2->p ||
+        new_pbc2->nPoints != 6u || new_pbc2->nChequers != 6u ||
+        !new_pbc2->fCubeful) {
+        BearoffClose(new_pbc1);
+        if (new_pbc2)
+            BearoffClose(new_pbc2);
+        return fail(error, BGC_STATUS_INITIALIZATION_FAILED,
+                    "could not load GNUbg 6x6 cubeful two-sided bearoff database");
+    }
+
+    BearoffClose(pbc1);
+    BearoffClose(pbc2);
+    pbc1 = new_pbc1;
+    pbc2 = new_pbc2;
+    EvalCacheFlush();
+    return BGC_STATUS_OK;
+}
+
+bgc_status
 bgc_engine_choose_turn(bgc_engine *engine,
                        const bgc_position *position,
                        const bgc_candidate *candidates,

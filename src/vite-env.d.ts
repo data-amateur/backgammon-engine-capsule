@@ -7,6 +7,11 @@ interface ImportMetaEnv {
   readonly VITE_SOURCE_URL?: string;
   readonly VITE_LICENSE_URL?: string;
   readonly VITE_GNUBG_ASSET_BASE?: string;
+  readonly VITE_GNUBG_BEAROFF_BASE?: string;
+  readonly VITE_GNUBG_BEAROFF_OS_SHA256?: string;
+  readonly VITE_GNUBG_BEAROFF_TS_SHA256?: string;
+  readonly VITE_GNUBG_BEAROFF_BYTES?: string;
+  readonly VITE_GNUBG_BEAROFF_TRANSFER_BYTES?: string;
   readonly VITE_MOCK_RESPONSE_DELAY_MS?: string;
 }
 

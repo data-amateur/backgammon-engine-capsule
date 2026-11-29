@@ -1,4 +1,5 @@
 import type {
+  BepBearoffId,
   BepEngineError,
   BepMethod,
   BepMethodPayloads,
@@ -9,6 +10,11 @@ import type { GnubgAssetUrls } from "./gnubgEngine";
 export interface CapsuleWorkerInitialize {
   readonly kind: "capsule.worker-initialize";
   readonly assets: GnubgAssetUrls;
+  /**
+   * Optional bearoff DB to preload on replacement workers; relies on the
+   * immutable HTTP cache and downgrades non-fatally on slow/offline links.
+   */
+  readonly preloadBearoff?: BepBearoffId;
 }
 
 export type CapsuleWorkerRequest = {
@@ -37,6 +43,7 @@ export type CapsuleToWorkerMessage =
 
 export interface CapsuleWorkerReady {
   readonly kind: "capsule.worker-ready";
+  readonly bearoffPreloadError?: BepEngineError;
 }
 
 export interface CapsuleWorkerStartupError {

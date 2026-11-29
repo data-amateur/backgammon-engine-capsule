@@ -1006,6 +1006,100 @@ bgc_wasm_reset(uint8_t *arena,
         arena, arena_size, error_offset);
 }
 
+int32_t
+bgc_wasm_load_bearoff_with_engine(bgc_engine *engine,
+                                  uint8_t *arena_memory,
+                                  const uint32_t arena_size,
+                                  const uint32_t request_offset,
+                                  const uint32_t error_offset) {
+    bgc_wasm_arena_view arena;
+    bgc_wasm_range request_range;
+    bgc_wasm_range error_range;
+    bgc_wasm_range one_sided_range;
+    bgc_wasm_range two_sided_range;
+    bgc_wasm_range top_ranges[2];
+    bgc_wasm_range all_ranges[4];
+    bgc_wasm_init_request_v1 request;
+    char one_sided_path[BGC_WASM_MAX_PATH_BYTES + 1u];
+    char two_sided_path[BGC_WASM_MAX_PATH_BYTES + 1u];
+    bgc_error native_error = {{0}};
+    bgc_status native_status;
+    int32_t status;
+
+    if (!bgc_wasm_arena_view_init(&arena, arena_memory, arena_size) ||
+        !make_struct_range(&arena, request_offset, sizeof(request),
+                           &request_range) ||
+        !make_struct_range(&arena, error_offset, sizeof(bgc_wasm_error_v1),
+                           &error_range))
+        return BGC_WASM_STATUS_INVALID_ARGUMENT;
+    top_ranges[0] = request_range;
+    top_ranges[1] = error_range;
+    if (!bgc_wasm_ranges_are_disjoint(top_ranges, 2u))
+        return BGC_WASM_STATUS_INVALID_ARGUMENT;
+
+    bgc_wasm_arena_load(&arena, &request_range, &request, sizeof(request));
+    status = header_status(&request.header, sizeof(request));
+    if (status != BGC_WASM_STATUS_OK) {
+        bgc_wasm_arena_clear(&arena, &error_range);
+        return fail_with_message(
+            status, &arena, &error_range, "unsupported bearoff request header");
+    }
+    if (!bgc_wasm_make_byte_range(
+            &arena, request.weights_path_offset,
+            request.weights_path_length, 1u, 0, &one_sided_range) ||
+        !bgc_wasm_make_byte_range(
+            &arena, request.match_equity_path_offset,
+            request.match_equity_path_length, 1u, 0, &two_sided_range))
+        return BGC_WASM_STATUS_INVALID_ARGUMENT;
+    all_ranges[0] = request_range;
+    all_ranges[1] = error_range;
+    all_ranges[2] = one_sided_range;
+    all_ranges[3] = two_sided_range;
+    if (!bgc_wasm_ranges_are_disjoint(all_ranges, 4u))
+        return BGC_WASM_STATUS_INVALID_ARGUMENT;
+    bgc_wasm_arena_clear(&arena, &error_range);
+
+    if (!reserved_is_zero(request.reserved, 2u))
+        return fail_with_message(
+            BGC_WASM_STATUS_INVALID_ARGUMENT, &arena, &error_range,
+            "bearoff request reserved fields must be zero");
+    if (!bgc_wasm_utf8_is_valid_path(
+            arena.base + one_sided_range.offset, one_sided_range.length) ||
+        !bgc_wasm_utf8_is_valid_path(
+            arena.base + two_sided_range.offset, two_sided_range.length))
+        return fail_with_message(
+            BGC_WASM_STATUS_INVALID_ARGUMENT, &arena, &error_range,
+            "bearoff database paths must be valid UTF-8");
+    if (engine == NULL)
+        return fail_with_message(
+            BGC_WASM_STATUS_NOT_READY, &arena, &error_range,
+            "engine is not initialized");
+
+    memcpy(one_sided_path, arena.base + one_sided_range.offset,
+           one_sided_range.length);
+    one_sided_path[one_sided_range.length] = '\0';
+    memcpy(two_sided_path, arena.base + two_sided_range.offset,
+           two_sided_range.length);
+    two_sided_path[two_sided_range.length] = '\0';
+
+    native_status = bgc_engine_load_bearoff(
+        engine, one_sided_path, two_sided_path, &native_error);
+    if (native_status != BGC_STATUS_OK)
+        return fail_with_adapter_error(
+            native_status, &arena, &error_range, &native_error);
+    return BGC_WASM_STATUS_OK;
+}
+
+int32_t
+bgc_wasm_load_bearoff(uint8_t *arena,
+                      const uint32_t arena_size,
+                      const uint32_t request_offset,
+                      const uint32_t error_offset) {
+    return bgc_wasm_load_bearoff_with_engine(
+        wrapper_state == BGC_WRAPPER_ACTIVE ? wrapper_engine : NULL,
+        arena, arena_size, request_offset, error_offset);
+}
+
 void
 bgc_wasm_dispose(void) {
     if (wrapper_state == BGC_WRAPPER_ACTIVE && wrapper_engine != NULL)

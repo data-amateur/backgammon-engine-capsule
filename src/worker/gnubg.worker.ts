@@ -2,9 +2,10 @@
 
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import type {
-  BepEngineError,
-  BepMethod,
+import {
+  BEP_ANALYSIS_SCHEMA_VERSION,
+  type BepEngineError,
+  type BepMethod,
 } from "../protocol/types";
 import {
   GnubgEngine,
@@ -26,8 +27,11 @@ type WorkerState =
   | "failed"
   | "disposed";
 
+const BEAROFF_FETCH_TIMEOUT_MS = 115_000;
 const workerScope = globalThis as unknown as DedicatedWorkerGlobalScope;
 const cancelledRequests = new Set<string>();
+const bearoffAbortControllers = new Map<string, AbortController>();
+let initAbortController: AbortController | null = null;
 let engine: GnubgEngine | null = null;
 let state: WorkerState = "waiting";
 
@@ -96,6 +100,12 @@ function disposeWorker(): void {
     return;
   }
   state = "disposed";
+  initAbortController?.abort();
+  initAbortController = null;
+  for (const controller of bearoffAbortControllers.values()) {
+    controller.abort();
+  }
+  bearoffAbortControllers.clear();
   cancelledRequests.clear();
   releaseEngine();
   workerScope.close();
@@ -130,9 +140,54 @@ async function initialize(
       created.dispose();
       return;
     }
+    let bearoffPreloadError: BepEngineError | undefined;
+    if (message.preloadBearoff) {
+      const controller = new AbortController();
+      initAbortController = controller;
+      const timeoutId = globalThis.setTimeout(() => {
+        controller.abort();
+      }, BEAROFF_FETCH_TIMEOUT_MS);
+      try {
+        await created.loadBearoff(
+          {
+            schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+            database: message.preloadBearoff,
+          },
+          performance.now(),
+          controller.signal,
+        );
+      } catch (preloadError) {
+        if (preloadError instanceof GnubgEngineError && !preloadError.fatal) {
+          // Keep the worker usable in heuristic mode instead of wedging startup.
+          const sanitized = safeEngineError(preloadError.bepError);
+          bearoffPreloadError = {
+            ...sanitized,
+            details: {
+              ...(sanitized.details ?? {}),
+              bearoffDowngraded: true,
+            },
+          };
+        } else {
+          created.dispose();
+          throw preloadError;
+        }
+      } finally {
+        globalThis.clearTimeout(timeoutId);
+        if (initAbortController === controller) {
+          initAbortController = null;
+        }
+      }
+      if (isDisposed()) {
+        created.dispose();
+        return;
+      }
+    }
     engine = created;
     state = "ready";
-    workerScope.postMessage({ kind: "capsule.worker-ready" });
+    workerScope.postMessage({
+      kind: "capsule.worker-ready",
+      ...(bearoffPreloadError ? { bearoffPreloadError } : {}),
+    });
   } catch (error) {
     if (isDisposed()) {
       return;
@@ -158,6 +213,54 @@ async function initialize(
   }
 }
 
+async function runAsyncLoadBearoff(
+  message: Extract<CapsuleWorkerRequest, { readonly method: "load-bearoff" }>,
+  activeEngine: GnubgEngine,
+  startedAt: number,
+): Promise<void> {
+  const controller = new AbortController();
+  bearoffAbortControllers.set(message.requestId, controller);
+  const timeoutId = globalThis.setTimeout(() => {
+    controller.abort();
+  }, BEAROFF_FETCH_TIMEOUT_MS);
+  try {
+    const payload = await activeEngine.loadBearoff(
+      message.payload,
+      startedAt,
+      controller.signal,
+    );
+    if (
+      state === "ready" &&
+      engine === activeEngine &&
+      !cancelledRequests.delete(message.requestId)
+    ) {
+      const response: CapsuleWorkerResult = {
+        kind: "capsule.worker-result",
+        requestId: message.requestId,
+        method: message.method,
+        payload,
+      };
+      workerScope.postMessage(response);
+    }
+  } catch (error) {
+    if (
+      state !== "ready" ||
+      engine !== activeEngine ||
+      cancelledRequests.delete(message.requestId)
+    ) {
+      return;
+    }
+    if (error instanceof GnubgEngineError && !error.fatal) {
+      postRequestError(message.requestId, message.method, error.bepError);
+      return;
+    }
+    failWorker(error);
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+    bearoffAbortControllers.delete(message.requestId);
+  }
+}
+
 function runRequest(message: CapsuleWorkerRequest): void {
   const activeEngine = engine;
   if (state !== "ready" || !activeEngine) {
@@ -173,6 +276,10 @@ function runRequest(message: CapsuleWorkerRequest): void {
   }
 
   const startedAt = performance.now();
+  if (message.method === "load-bearoff") {
+    void runAsyncLoadBearoff(message, activeEngine, startedAt);
+    return;
+  }
   try {
     let response: CapsuleWorkerResult;
     switch (message.method) {
@@ -244,6 +351,7 @@ workerScope.addEventListener(
         break;
       case "capsule.worker-cancel":
         cancelledRequests.add(message.requestId);
+        bearoffAbortControllers.get(message.requestId)?.abort();
         break;
       case "capsule.worker-dispose":
         disposeWorker();

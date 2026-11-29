@@ -1,18 +1,30 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type {
-  BepRequestMessage,
-  BepResultMessage,
+import {
+  BEP_ANALYSIS_SCHEMA_VERSION,
+  BEP_GNUBG_BEAROFF_DATABASE_ID,
+  BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+  BEP_PROTOCOL,
+  BEP_VERSION,
+  type BepEngineMetadata,
+  type BepLoadBearoffRequest,
+  type BepLoadBearoffResult,
+  type BepRequestMessage,
+  type BepResultMessage,
 } from "../../src/protocol/types";
 import {
   bepCheckerAnalysisMatchesRequest,
   bepCubeAnalysisMatchesRequest,
+  bepLoadBearoffMatchesRequest,
   hasBepAnalysisCapability,
+  hasBepBearoffCapability,
   isBepEngineToHostMessage,
   isBepHostToEngineMessage,
   isBepAnalyzeCheckerResult,
   isBepAnalyzeCubeResult,
+  isBepLoadBearoffRequest,
+  isBepLoadBearoffResult,
 } from "../../src/protocol/validation";
 
 const serialized = readFileSync(
@@ -187,5 +199,135 @@ describe("shared serialized analysis contract v1", () => {
         equityLoss: 0.875,
       }),
     ).toBe(true);
+  });
+
+  it("validates load-bearoff capabilities, requests, results, and provenance", () => {
+    const baseHello = corpus.validEngineMessages[2] as BepResultMessage<"hello">;
+    const osSha = "a".repeat(64);
+    const tsSha = "b".repeat(64);
+    const makeMetadata = (loaded: boolean): BepEngineMetadata => {
+      const bearoff = loaded
+        ? BEP_GNUBG_BEAROFF_DATABASE_ID
+        : BEP_GNUBG_BEAROFF_HEURISTIC_ID;
+      const baseAnalysis = baseHello.payload.metadata.capabilities.analysis!;
+      return {
+        ...baseHello.payload.metadata,
+        capabilities: {
+          ...baseHello.payload.metadata.capabilities,
+          analysis: {
+            ...baseAnalysis,
+            methods: [...baseAnalysis.methods, "load-bearoff"],
+            quickProvenance: {
+              ...response.payload.provenance,
+              bearoff,
+            },
+            bearoffDatabases: {
+              id: BEP_GNUBG_BEAROFF_DATABASE_ID,
+              loaded,
+              approximateDownloadBytes: 8_296_036,
+              approximateTransferBytes: 6_806_598,
+              oneSidedSha256: osSha,
+              twoSidedSha256: tsSha,
+            },
+          },
+        },
+      };
+    };
+
+    const unloadedMeta = makeMetadata(false);
+    const loadedMeta = makeMetadata(true);
+    expect(hasBepBearoffCapability(baseHello.payload.metadata)).toBe(false);
+    expect(hasBepBearoffCapability(unloadedMeta)).toBe(true);
+    expect(hasBepBearoffCapability(loadedMeta)).toBe(true);
+
+    const loadRequest: BepLoadBearoffRequest = {
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+    };
+    const loadResult: BepLoadBearoffResult = {
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      loaded: true,
+      elapsedMs: 42.5,
+      metadata: loadedMeta,
+    };
+    const nonce = request.sessionNonce;
+    expect(isBepLoadBearoffRequest(loadRequest)).toBe(true);
+    expect(isBepLoadBearoffRequest({ ...loadRequest, database: "unknown" })).toBe(false);
+    expect(isBepLoadBearoffRequest({ ...loadRequest, schemaVersion: 2 })).toBe(false);
+    expect(
+      isBepHostToEngineMessage({
+        protocol: BEP_PROTOCOL,
+        version: BEP_VERSION,
+        sessionNonce: nonce,
+        kind: "bep.request",
+        requestId: "req:bearoff:1",
+        method: "load-bearoff",
+        payload: loadRequest,
+      }),
+    ).toBe(true);
+
+    expect(isBepLoadBearoffResult(loadResult)).toBe(true);
+    expect(bepLoadBearoffMatchesRequest(loadRequest, loadResult)).toBe(true);
+    expect(
+      isBepEngineToHostMessage({
+        protocol: BEP_PROTOCOL,
+        version: BEP_VERSION,
+        sessionNonce: nonce,
+        kind: "bep.result",
+        requestId: "req:bearoff:1",
+        method: "load-bearoff",
+        payload: loadResult,
+      }),
+    ).toBe(true);
+
+    // Reject loaded=false metadata, mismatched provenance, bad hashes, and negative/NaN elapsedMs.
+    expect(isBepLoadBearoffResult({ ...loadResult, metadata: unloadedMeta })).toBe(false);
+    expect(isBepLoadBearoffResult({ ...loadResult, elapsedMs: -1 })).toBe(false);
+    expect(isBepLoadBearoffResult({ ...loadResult, elapsedMs: Number.NaN })).toBe(false);
+    expect(
+      isBepLoadBearoffResult({
+        ...loadResult,
+        metadata: {
+          ...loadedMeta,
+          capabilities: {
+            ...loadedMeta.capabilities,
+            analysis: {
+              ...loadedMeta.capabilities.analysis!,
+              quickProvenance: {
+                ...response.payload.provenance,
+                bearoff: BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+              },
+            },
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isBepEngineToHostMessage({
+        protocol: BEP_PROTOCOL,
+        version: BEP_VERSION,
+        sessionNonce: nonce,
+        kind: "bep.result",
+        requestId: "req:hello:bad-sha",
+        method: "hello",
+        payload: {
+          selectedProtocolVersion: BEP_VERSION,
+          metadata: {
+            ...unloadedMeta,
+            capabilities: {
+              ...unloadedMeta.capabilities,
+              analysis: {
+                ...unloadedMeta.capabilities.analysis!,
+                bearoffDatabases: {
+                  ...unloadedMeta.capabilities.analysis!.bearoffDatabases!,
+                  oneSidedSha256: "not-a-sha256",
+                },
+              },
+            },
+          },
+        },
+      }),
+    ).toBe(false);
   });
 });

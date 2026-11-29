@@ -224,6 +224,18 @@ bgc_status bgc_engine_create(
     bgc_error *error
 );
 
+/*
+ * Replaces GNUbg's process-wide bearoff contexts (pbc1/pbc2) atomically and
+ * flushes the evaluation cache. Subsequent evaluations in the same process
+ * (both analysis and gameplay) use the loaded databases.
+ */
+bgc_status bgc_engine_load_bearoff(
+    bgc_engine *engine,
+    const char *one_sided_path,
+    const char *two_sided_path,
+    bgc_error *error
+);
+
 bgc_status bgc_engine_choose_turn(
     bgc_engine *engine,
     const bgc_position *position,

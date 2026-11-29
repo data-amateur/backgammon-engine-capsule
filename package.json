@@ -24,6 +24,7 @@
     "verify:dist": "node scripts/verify-dist.mjs",
     "verify:gnubg-source": "node scripts/verify-gnubg-source.mjs",
     "generate:gnubg-met": "node scripts/generate-gnubg-met.mjs",
+    "generate:gnubg-bearoff": "node scripts/generate-gnubg-bearoff.mjs",
     "test:gnubg-met-generator": "node scripts/test-generate-gnubg-met.mjs",
     "verify": "npm run verify:gnubg-source && npm run test:gnubg-met-generator && npm run test:source-bundle && npm run typecheck && npm run lint && npm run test && npm run test:wasm-abi-layout && npm run test:gnubg-native",
     "prepare:gnubg-source": "node scripts/prepare-gnubg-source.mjs",

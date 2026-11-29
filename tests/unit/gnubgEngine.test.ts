@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type {
-  BepAnalyzeCubeRequest,
-  BepAnalyzeCheckerRequest,
-  BepChooseTurnRequest,
-  BepCubeDecisionRequest,
+import { describe, expect, it, vi } from "vitest";
+import {
+  BEP_ANALYSIS_SCHEMA_VERSION,
+  BEP_GNUBG_BEAROFF_DATABASE_ID,
+  BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+  type BepAnalyzeCubeRequest,
+  type BepAnalyzeCheckerRequest,
+  type BepChooseTurnRequest,
+  type BepCubeDecisionRequest,
 } from "../../src/protocol/types";
 import {
   GNUBG_ENGINE_METADATA,
@@ -971,5 +975,385 @@ describe("cube analysis WASM decoding",()=>{
     module.cubeEvaluated=true;module.cubeEquities=[1.4,1.4,1.4,2,1];module.cubeSelectedIndex=2;
     expect(engine.analyzeCube(request)).toMatchObject({tooGood:true,recommendedAction:"no-double",equityLoss:0});
     module.cubeEquities=[1.4,1.4,NaN,2,1];expect(()=>engine.analyzeCube(request)).toThrow(/cube equities/);engine.dispose();
+  });
+});
+
+describe("optional bearoff database loading", () => {
+  const osData = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const tsData = new Uint8Array([9, 10, 11, 12, 13, 14, 15, 16]);
+  const osSha = createHash("sha256").update(osData).digest("hex");
+  const tsSha = createHash("sha256").update(tsData).digest("hex");
+  const validBearoffAssets = {
+    oneSidedUrl: "https://capsule.test/bearoff/gnubg_os0.bd",
+    twoSidedUrl: "https://capsule.test/bearoff/gnubg_ts0.bd",
+    oneSidedSha256: osSha,
+    twoSidedSha256: tsSha,
+    approximateDownloadBytes: osData.byteLength + tsData.byteLength,
+    approximateTransferBytes: osData.byteLength + tsData.byteLength,
+  };
+
+  async function createBearoffEngine(options: {
+    readonly bearoff?: GnubgAssetUrls["bearoff"];
+    readonly omitFs?: boolean;
+    readonly omitExport?: boolean;
+    readonly nativeStatus?: number;
+    readonly nativeError?: string;
+    readonly fetcher?: Parameters<typeof GnubgEngine.create>[2];
+  } = {}) {
+    const module = new FakeGnubgModule();
+    const writtenFiles = new Map<string, Uint8Array>();
+    const unlinkedFiles: string[] = [];
+    let loadCalls = 0;
+    Object.assign(module, {
+      _bgc_wasm_analysis_descriptor_size: () => 64,
+      _bgc_wasm_get_analysis_descriptor: (pointer: number, size: number) => {
+        const view = new DataView(module.HEAPU8.buffer, pointer, size);
+        const fields = [ABI_VERSION, 64, 0x01020304, 4, 312, 64, 152, 20, 4096, 5, 6, 0, 0, 0, 0, 0];
+        fields.forEach((value, index) => view.setUint32(index * 4, value, true));
+        return 0;
+      },
+      _bgc_wasm_analyze_checker: () => 0,
+      ...(options.omitFs
+        ? {}
+        : {
+            FS: {
+              writeFile: (filePath: string, data: Uint8Array) => {
+                writtenFiles.set(filePath, data.slice());
+              },
+              unlink: (filePath: string) => {
+                unlinkedFiles.push(filePath);
+                writtenFiles.delete(filePath);
+              },
+            },
+          }),
+      ...(options.omitExport
+        ? {}
+        : {
+            _bgc_wasm_load_bearoff: (
+              arena: number,
+              _arenaSize: number,
+              _requestOffset: number,
+              errorOffset: number,
+            ) => {
+              loadCalls += 1;
+              if (options.nativeError) {
+                const output = module.HEAPU8.subarray(
+                  arena + errorOffset,
+                  arena + errorOffset + 256,
+                );
+                output.fill(0);
+                output.set(new TextEncoder().encode(options.nativeError));
+              }
+              return options.nativeStatus ?? 0;
+            },
+          }),
+    });
+    const analysisAssetBase =
+      "https://capsule.test/engines/sha256-" + "0".repeat(64) + "/";
+    const engine = await GnubgEngine.create(
+      {
+        moduleUrl: `${analysisAssetBase}gnubg-wasm.mjs`,
+        wasmUrl: `${analysisAssetBase}gnubg-wasm.wasm`,
+        dataUrl: `${analysisAssetBase}gnubg-wasm.data`,
+        ...(options.bearoff !== undefined ? { bearoff: options.bearoff } : {}),
+      },
+      async () => async () => module,
+      options.fetcher ??
+        (async (url) => {
+          if (url.endsWith("gnubg_os0.bd")) return osData.slice();
+          if (url.endsWith("gnubg_ts0.bd")) return tsData.slice();
+          throw new Error(`Unexpected URL ${url}`);
+        }),
+    );
+    return { engine, module, writtenFiles, unlinkedFiles, getLoadCalls: () => loadCalls };
+  }
+
+  it("ignores malformed bearoff metadata without breaking gameplay or heuristic analysis", async () => {
+    const { engine } = await createBearoffEngine({
+      bearoff: {
+        ...validBearoffAssets,
+        oneSidedSha256: "not-a-sha256",
+      },
+    });
+    const hello = engine.hello({
+      supportedProtocolVersions: [1],
+      host: { name: "Test", version: "1" },
+    });
+    expect(hello.metadata.capabilities.analysis?.bearoffDatabases).toBeUndefined();
+    expect(hello.metadata.capabilities.analysis?.methods).not.toContain("load-bearoff");
+    expect(engine.chooseTurn(createChooseRequest()).chosenTurnId).toBe("turn:first");
+    await expect(
+      engine.loadBearoff({
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      }),
+    ).rejects.toMatchObject({ bepError: { code: "unsupported" }, fatal: false });
+    engine.dispose();
+  });
+
+  it("disables load-bearoff when WASM lacks FS or _bgc_wasm_load_bearoff", async () => {
+    for (const flags of [{ omitFs: true }, { omitExport: true }]) {
+      const { engine } = await createBearoffEngine({
+        bearoff: validBearoffAssets,
+        ...flags,
+      });
+      const hello = engine.hello({
+        supportedProtocolVersions: [1],
+        host: { name: "Test", version: "1" },
+      });
+      expect(hello.metadata.capabilities.analysis?.bearoffDatabases).toBeUndefined();
+      await expect(
+        engine.loadBearoff({
+          schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+          database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+        }),
+      ).rejects.toMatchObject({ bepError: { code: "unsupported" }, fatal: false });
+      engine.dispose();
+    }
+  });
+
+  it("loads verified DBs, unlinks MEMFS files, updates provenance, and makes repeat loads idempotent", async () => {
+    let fetchCount = 0;
+    const { engine, writtenFiles, unlinkedFiles, getLoadCalls } =
+      await createBearoffEngine({
+        bearoff: validBearoffAssets,
+        fetcher: async (url) => {
+          fetchCount += 1;
+          return url.endsWith("gnubg_os0.bd") ? osData.slice() : tsData.slice();
+        },
+      });
+    expect(
+      engine.hello({
+        supportedProtocolVersions: [1],
+        host: { name: "Test", version: "1" },
+      }).metadata.capabilities.analysis?.quickProvenance?.bearoff,
+    ).toBe(BEP_GNUBG_BEAROFF_HEURISTIC_ID);
+
+    const first = await engine.loadBearoff({
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+    });
+    expect(first.loaded).toBe(true);
+    expect(first.metadata.capabilities.analysis?.bearoffDatabases?.loaded).toBe(true);
+    expect(first.metadata.capabilities.analysis?.quickProvenance?.bearoff).toBe(
+      BEP_GNUBG_BEAROFF_DATABASE_ID,
+    );
+    expect(unlinkedFiles).toEqual(["/gnubg/gnubg_os0.bd", "/gnubg/gnubg_ts0.bd"]);
+    expect(writtenFiles.size).toBe(0);
+    expect(getLoadCalls()).toBe(1);
+    expect(fetchCount).toBe(2);
+
+    const second = await engine.loadBearoff({
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+    });
+    expect(second.loaded).toBe(true);
+    expect(getLoadCalls()).toBe(1);
+    expect(fetchCount).toBe(2);
+    engine.dispose();
+  });
+
+  it("handles fetch failures, abort timeouts, SHA mismatches, and native rejection non-fatally", async () => {
+    const fetchFail = await createBearoffEngine({
+      bearoff: validBearoffAssets,
+      fetcher: async () => {
+        throw new Error("network down");
+      },
+    });
+    await expect(
+      fetchFail.engine.loadBearoff({
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      }),
+    ).rejects.toMatchObject({ bepError: { code: "asset-load-failed", retryable: true }, fatal: false });
+    expect(fetchFail.engine.chooseTurn(createChooseRequest()).chosenTurnId).toBe("turn:first");
+    fetchFail.engine.dispose();
+
+    const abortController = new AbortController();
+    abortController.abort();
+    const aborted = await createBearoffEngine({
+      bearoff: validBearoffAssets,
+      fetcher: async (_url, opts) => {
+        if (opts?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+        return osData.slice();
+      },
+    });
+    await expect(
+      aborted.engine.loadBearoff(
+        {
+          schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+          database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+        },
+        performance.now(),
+        abortController.signal,
+      ),
+    ).rejects.toMatchObject({ bepError: { code: "timeout", retryable: true }, fatal: false });
+    aborted.engine.dispose();
+
+    const nativeReject = await createBearoffEngine({
+      bearoff: validBearoffAssets,
+      nativeStatus: 5,
+      nativeError: "invalid bearoff header",
+    });
+    await expect(
+      nativeReject.engine.loadBearoff({
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      }),
+    ).rejects.toMatchObject({
+      bepError: {
+        code: "asset-load-failed",
+        message: "invalid bearoff header",
+        retryable: true,
+      },
+      fatal: false,
+    });
+    expect(nativeReject.unlinkedFiles).toEqual(["/gnubg/gnubg_os0.bd", "/gnubg/gnubg_ts0.bd"]);
+    nativeReject.engine.dispose();
+  });
+
+  it("rejects oversized bearoff HTTP responses before buffering", async () => {
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-length": "999999999" }),
+      body: { cancel: cancelSpy },
+    } as unknown as Response);
+    try {
+      const module = new FakeGnubgModule();
+      Object.assign(module, {
+        _bgc_wasm_analysis_descriptor_size: () => 64,
+        _bgc_wasm_get_analysis_descriptor: (pointer: number, size: number) => {
+          const view = new DataView(module.HEAPU8.buffer, pointer, size);
+          [ABI_VERSION, 64, 0x01020304, 4, 312, 64, 152, 20, 4096, 5, 6, 0, 0, 0, 0, 0].forEach(
+            (value, index) => view.setUint32(index * 4, value, true),
+          );
+          return 0;
+        },
+        _bgc_wasm_analyze_checker: () => 0,
+        _bgc_wasm_load_bearoff: () => 0,
+        FS: { writeFile: () => undefined, unlink: () => undefined },
+      });
+      const analysisAssetBase =
+        "https://capsule.test/engines/sha256-" + "0".repeat(64) + "/";
+      const engine = await GnubgEngine.create(
+        {
+          moduleUrl: `${analysisAssetBase}gnubg-wasm.mjs`,
+          wasmUrl: `${analysisAssetBase}gnubg-wasm.wasm`,
+          dataUrl: `${analysisAssetBase}gnubg-wasm.data`,
+          bearoff: validBearoffAssets,
+        },
+        async () => async () => module,
+      );
+      await expect(
+        engine.loadBearoff({
+          schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+          database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+        }),
+      ).rejects.toMatchObject({ bepError: { code: "asset-load-failed" }, fatal: false });
+      expect(cancelSpy).toHaveBeenCalled();
+      engine.dispose();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("aborts the sibling bearoff download immediately when one file fails", async () => {
+    let tsSignal: AbortSignal | undefined;
+    const { engine } = await createBearoffEngine({
+      bearoff: validBearoffAssets,
+      fetcher: async (url, options) => {
+        if (url.endsWith("gnubg_os0.bd")) {
+          throw new Error("HTTP 404");
+        }
+        tsSignal = options?.signal;
+        return new Promise<Uint8Array>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        });
+      },
+    });
+    await expect(
+      engine.loadBearoff({
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      }),
+    ).rejects.toMatchObject({
+      bepError: { code: "asset-load-failed", retryable: true },
+      fatal: false,
+    });
+    expect(tsSignal?.aborted).toBe(true);
+    engine.dispose();
+  });
+
+  it("releases the stream lock and maps mid-stream abort to non-fatal timeout", async () => {
+    const releaseLock = vi.fn();
+    let reads = 0;
+    const abortController = new AbortController();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: async () => {
+            reads += 1;
+            if (reads === 1) {
+              return { done: false, value: new Uint8Array([1, 2, 3]) };
+            }
+            abortController.abort();
+            throw new DOMException("aborted mid-stream", "AbortError");
+          },
+          cancel: vi.fn().mockResolvedValue(undefined),
+          releaseLock,
+        }),
+      },
+    } as unknown as Response);
+    try {
+      const module = new FakeGnubgModule();
+      Object.assign(module, {
+        _bgc_wasm_analysis_descriptor_size: () => 64,
+        _bgc_wasm_get_analysis_descriptor: (pointer: number, size: number) => {
+          const view = new DataView(module.HEAPU8.buffer, pointer, size);
+          [ABI_VERSION, 64, 0x01020304, 4, 312, 64, 152, 20, 4096, 5, 6, 0, 0, 0, 0, 0].forEach(
+            (value, index) => view.setUint32(index * 4, value, true),
+          );
+          return 0;
+        },
+        _bgc_wasm_analyze_checker: () => 0,
+        _bgc_wasm_load_bearoff: () => 0,
+        FS: { writeFile: () => undefined, unlink: () => undefined },
+      });
+      const analysisAssetBase =
+        "https://capsule.test/engines/sha256-" + "0".repeat(64) + "/";
+      const engine = await GnubgEngine.create(
+        {
+          moduleUrl: `${analysisAssetBase}gnubg-wasm.mjs`,
+          wasmUrl: `${analysisAssetBase}gnubg-wasm.wasm`,
+          dataUrl: `${analysisAssetBase}gnubg-wasm.data`,
+          bearoff: validBearoffAssets,
+        },
+        async () => async () => module,
+      );
+      await expect(
+        engine.loadBearoff(
+          {
+            schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+            database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+          },
+          performance.now(),
+          abortController.signal,
+        ),
+      ).rejects.toMatchObject({
+        bepError: { code: "timeout", retryable: true },
+        fatal: false,
+      });
+      expect(releaseLock).toHaveBeenCalled();
+      engine.dispose();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

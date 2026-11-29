@@ -51,6 +51,7 @@ function runRequest(message: CapsuleWorkerRequest): void {
       switch (message.method) {
         case "analyze-checker":
         case "analyze-cube":
+        case "load-bearoff":
           postError(message.requestId, message.method, {
             code: "unsupported",
             message: "The mock engine does not provide analysis",

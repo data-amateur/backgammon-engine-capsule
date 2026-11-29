@@ -345,6 +345,19 @@ int32_t bgc_wasm_init(
     uint32_t error_offset
 );
 
+/*
+ * Loads optional one-sided and two-sided bearoff databases into the active
+ * engine. Reuses bgc_wasm_init_request_v1 layout:
+ * - weights_path_{offset,length}: UTF-8 MEMFS path to gnubg_os0.bd (one-sided)
+ * - match_equity_path_{offset,length}: UTF-8 MEMFS path to gnubg_ts0.bd (two-sided)
+ */
+int32_t bgc_wasm_load_bearoff(
+    uint8_t *arena,
+    uint32_t arena_size,
+    uint32_t request_offset,
+    uint32_t error_offset
+);
+
 int32_t bgc_wasm_choose_turn(
     uint8_t *arena,
     uint32_t arena_size,

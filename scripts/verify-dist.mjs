@@ -133,6 +133,45 @@ for (const record of manifest.files) {
 
 const enginePrefix = manifest.publicBase.slice(1);
 const sourceArchivePath = manifest.sourceBundle.path;
+const bearoff = manifest.bearoffDatabases;
+const bearoffPrefix =
+  typeof bearoff?.publicBase === "string" ? bearoff.publicBase.slice(1) : "";
+if (
+  !bearoff ||
+  bearoff.id !== "gnubg-os0-ts0-1.08.003" ||
+  !/^sha256-[0-9a-f]{64}$/u.test(bearoff.contentVersion) ||
+  bearoff.publicBase !== `/bearoff/${bearoff.contentVersion}/` ||
+  bearoff.oneSided?.path !== `${bearoffPrefix}gnubg_os0.bd` ||
+  bearoff.twoSided?.path !== `${bearoffPrefix}gnubg_ts0.bd` ||
+  !Number.isSafeInteger(bearoff.oneSided?.size) ||
+  bearoff.oneSided.size <= 0 ||
+  !/^[0-9a-f]{64}$/u.test(bearoff.oneSided?.sha256) ||
+  !Number.isSafeInteger(bearoff.twoSided?.size) ||
+  bearoff.twoSided.size <= 0 ||
+  !/^[0-9a-f]{64}$/u.test(bearoff.twoSided?.sha256) ||
+  !Number.isSafeInteger(bearoff.approximateDownloadBytes) ||
+  bearoff.approximateDownloadBytes !==
+    bearoff.oneSided.size + bearoff.twoSided.size ||
+  !Number.isSafeInteger(bearoff.approximateTransferBytes) ||
+  bearoff.approximateTransferBytes <= 0
+) {
+  throw new Error("Manifest optional bearoff database metadata is missing or invalid");
+}
+for (const entry of [bearoff.oneSided, bearoff.twoSided]) {
+  const manifestRecord = manifest.files.find(
+    (record) => record.path === entry.path,
+  );
+  if (
+    !manifestRecord ||
+    manifestRecord.role !== "optional-bearoff-database" ||
+    manifestRecord.size !== entry.size ||
+    manifestRecord.sha256 !== entry.sha256
+  ) {
+    throw new Error(
+      `Optional bearoff database manifest entry mismatches staged file record: ${entry.path}`,
+    );
+  }
+}
 const requiredEngineFiles = [
   "gnubg-wasm.mjs",
   "gnubg-wasm.wasm",
@@ -239,6 +278,44 @@ for (const fileName of [
 const calculatedVersion = `sha256-${contentDigest.digest("hex")}`;
 if (calculatedVersion !== manifest.contentVersion) {
   throw new Error("Engine content version does not match its payload");
+}
+
+const bearoffDigest = createHash("sha256");
+for (const [fileName, relativePath] of [
+  ["gnubg_os0.bd", bearoff.oneSided.path],
+  ["gnubg_ts0.bd", bearoff.twoSided.path],
+]) {
+  bearoffDigest.update(fileName, "utf8");
+  bearoffDigest.update("\0", "utf8");
+  bearoffDigest.update(await readFile(path.join(distRoot, relativePath)));
+  bearoffDigest.update("\0", "utf8");
+}
+const calculatedBearoffVersion = `sha256-${bearoffDigest.digest("hex")}`;
+if (
+  calculatedBearoffVersion !== bearoff.contentVersion ||
+  bearoff.publicBase !== `/bearoff/${calculatedBearoffVersion}/`
+) {
+  throw new Error("Bearoff content version does not match its shipped databases");
+}
+
+const entryJsFiles = files.filter(
+  (file) => file.startsWith("assets/index-") && file.endsWith(".js"),
+);
+const entryJsBundle = (
+  await Promise.all(
+    entryJsFiles.map((file) => readFile(path.join(distRoot, file), "utf8")),
+  )
+).join("\n");
+for (const expectedBearoffToken of [
+  bearoff.publicBase,
+  bearoff.oneSided.sha256,
+  bearoff.twoSided.sha256,
+]) {
+  if (!entryJsBundle.includes(expectedBearoffToken)) {
+    throw new Error(
+      `Built capsule JS bundle is missing bearoff verification metadata: ${expectedBearoffToken}`,
+    );
+  }
 }
 
 const buildInfo = JSON.parse(
@@ -483,16 +560,24 @@ const noCachePatterns = [
 const immutablePatterns = [
   "/assets/*",
   manifest.publicBase + "*",
+  bearoff.publicBase + "*",
   manifest.sourceBundle.publicBase + "*",
 ];
 const sourceArchivePattern = `/${manifest.sourceBundle.path}`;
 const engineDataPattern = `${manifest.publicBase}gnubg-wasm.data`;
+const bearoffOsPattern = `/${bearoff.oneSided.path}`;
+const bearoffTsPattern = `/${bearoff.twoSided.path}`;
+const binaryAssetPatterns = [
+  engineDataPattern,
+  bearoffOsPattern,
+  bearoffTsPattern,
+];
 const expectedPatterns = [
   "/*",
   ...noCachePatterns,
   ...immutablePatterns,
   sourceArchivePattern,
-  engineDataPattern,
+  ...binaryAssetPatterns,
 ];
 const globalHeaders = headerRules.get("/*");
 const contentSecurityPolicy = globalHeaders?.get("Content-Security-Policy");
@@ -521,9 +606,12 @@ if (
     "Content-Disposition":
       "attachment; filename=backgammon-engine-capsule-source.tar.gz",
   }) ||
-  !hasExactHeaderRule(engineDataPattern, {
-    "Content-Type": "application/octet-stream",
-  }) ||
+  binaryAssetPatterns.some(
+    (pattern) =>
+      !hasExactHeaderRule(pattern, {
+        "Content-Type": "application/octet-stream",
+      }),
+  ) ||
   !contentSecurityPolicy?.includes("'wasm-unsafe-eval'") ||
   contentSecurityPolicy.includes(" 'unsafe-eval'")
 ) {

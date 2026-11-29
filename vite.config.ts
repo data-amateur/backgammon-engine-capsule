@@ -20,6 +20,24 @@ interface BrowserAssetManifest {
   readonly mode: string;
   readonly engine: string;
   readonly publicBase: string;
+  readonly bearoffDatabases?: {
+    readonly id: string;
+    readonly publicBase: string;
+    readonly oneSided: {
+      readonly path: string;
+      readonly size: number;
+      readonly gzipSize: number;
+      readonly sha256: string;
+    };
+    readonly twoSided: {
+      readonly path: string;
+      readonly size: number;
+      readonly gzipSize: number;
+      readonly sha256: string;
+    };
+    readonly approximateDownloadBytes: number;
+    readonly approximateTransferBytes: number;
+  };
   readonly capsuleOrigin: string;
   readonly buildId: string;
   readonly sourceUrl: string;
@@ -140,7 +158,7 @@ function emitStaticHostHeaders(
   headers: Readonly<Record<string, string>>,
   immutableAssetPatterns: readonly string[],
   sourceArchivePath: string,
-  engineDataPath: string,
+  binaryAssetPaths: readonly string[],
 ): Plugin {
   return {
     name: "emit-capsule-security-headers",
@@ -180,11 +198,13 @@ function emitStaticHostHeaders(
           "  Content-Encoding: identity",
           "  Content-Disposition: attachment; filename=backgammon-engine-capsule-source.tar.gz",
           "",
-          // Hosts infer file types differently per upload tool; one left the
-          // preloaded data file without any Content-Type.
-          engineDataPath,
-          "  Content-Type: application/octet-stream",
-          "",
+          // Hosts infer binary file types differently per upload tool; pin
+          // application/octet-stream for preloaded data and optional bearoff DBs.
+          ...binaryAssetPaths.flatMap((binaryPath) => [
+            binaryPath,
+            "  Content-Type: application/octet-stream",
+            "",
+          ]),
         ].join("\n"),
       });
     },
@@ -273,10 +293,15 @@ export default defineConfig(({ mode }) => {
   }
 
   const headers = createSecurityHeaders(parentOrigins, capsuleOrigin);
+  const bearoff = manifest.bearoffDatabases;
   const immutableContentPaths = new Set(
     manifest.files
       .map(({ path: publicPath }) => `/${publicPath}`)
-      .filter((publicPath) => publicPath.startsWith(manifest.publicBase)),
+      .filter(
+        (publicPath) =>
+          publicPath.startsWith(manifest.publicBase) ||
+          (bearoff ? publicPath.startsWith(bearoff.publicBase) : false),
+      ),
   );
   if (immutableContentPaths.size === 0) {
     throw new Error("Generated GNUbg browser manifest has no engine assets");
@@ -286,18 +311,44 @@ export default defineConfig(({ mode }) => {
     throw new Error("Generated GNUbg browser manifest has no engine data file");
   }
   immutableContentPaths.add(`/${manifest.sourceBundle.path}`);
+  const immutablePatterns = [
+    `${manifest.publicBase}*`,
+    ...(bearoff ? [`${bearoff.publicBase}*`] : []),
+    `${manifest.sourceBundle.publicBase}*`,
+  ];
+  const binaryAssetPaths = [
+    engineDataPath,
+    ...(bearoff ? [`/${bearoff.oneSided.path}`, `/${bearoff.twoSided.path}`] : []),
+  ];
   return {
     publicDir: generatedPublicRoot,
     define: {
       "import.meta.env.VITE_GNUBG_ASSET_BASE": JSON.stringify(
         manifest.publicBase,
       ),
+      "import.meta.env.VITE_GNUBG_BEAROFF_BASE": JSON.stringify(
+        bearoff?.publicBase ?? "",
+      ),
+      "import.meta.env.VITE_GNUBG_BEAROFF_OS_SHA256": JSON.stringify(
+        bearoff?.oneSided.sha256 ?? "",
+      ),
+      "import.meta.env.VITE_GNUBG_BEAROFF_TS_SHA256": JSON.stringify(
+        bearoff?.twoSided.sha256 ?? "",
+      ),
+      "import.meta.env.VITE_GNUBG_BEAROFF_BYTES": JSON.stringify(
+        bearoff ? String(bearoff.approximateDownloadBytes) : "",
+      ),
+      "import.meta.env.VITE_GNUBG_BEAROFF_TRANSFER_BYTES": JSON.stringify(
+        bearoff ? String(bearoff.approximateTransferBytes) : "",
+      ),
     },
     plugins: [
-      emitStaticHostHeaders(headers, [
-        `${manifest.publicBase}*`,
-        `${manifest.sourceBundle.publicBase}*`,
-      ], `/${manifest.sourceBundle.path}`, engineDataPath),
+      emitStaticHostHeaders(
+        headers,
+        immutablePatterns,
+        `/${manifest.sourceBundle.path}`,
+        binaryAssetPaths,
+      ),
       applyPreviewCachePolicy(
         immutableContentPaths,
         `/${manifest.sourceBundle.path}`,

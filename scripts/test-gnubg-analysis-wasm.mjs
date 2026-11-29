@@ -268,3 +268,139 @@ try {
 } finally {
   engine.dispose();
 }
+
+// Verify optional on-demand one-sided (6-pt) + two-sided (6x6) bearoff DB loading in real WASM.
+const buildInfo = JSON.parse(readFileSync(path.join(buildRoot, "build-info.json"), "utf8"));
+const osBytes = new Uint8Array(readFileSync(path.join(buildRoot, "gnubg_os0.bd")));
+const tsBytes = new Uint8Array(readFileSync(path.join(buildRoot, "gnubg_ts0.bd")));
+const bearoffBase = "https://capsule.test/bearoff/sha256-" + "0".repeat(64) + "/";
+let tamperOneSided = false;
+let failFetch = false;
+const bearoffEngine = await GnubgEngine.create(
+  {
+    moduleUrl: base + "gnubg-wasm.mjs",
+    wasmUrl: base + "gnubg-wasm.wasm",
+    dataUrl: base + "gnubg-wasm.data",
+    bearoff: {
+      oneSidedUrl: bearoffBase + "gnubg_os0.bd",
+      twoSidedUrl: bearoffBase + "gnubg_ts0.bd",
+      oneSidedSha256: buildInfo.optionalBearoff.oneSided.sha256,
+      twoSidedSha256: buildInfo.optionalBearoff.twoSided.sha256,
+      approximateDownloadBytes: buildInfo.optionalBearoff.totalSize,
+      approximateTransferBytes: buildInfo.optionalBearoff.totalGzipSize,
+    },
+  },
+  async () => async () => createModule({ locateFile: (file) => path.join(buildRoot, file) }),
+  async (url) => {
+    if (failFetch) {
+      throw new Error("HTTP 503 simulated bearoff outage");
+    }
+    if (url.endsWith("gnubg_os0.bd")) {
+      if (tamperOneSided) {
+        const corrupted = osBytes.slice();
+        corrupted[0] ^= 0xff;
+        return corrupted;
+      }
+      return osBytes.slice();
+    }
+    if (url.endsWith("gnubg_ts0.bd")) return tsBytes.slice();
+    throw new Error("Unexpected bearoff URL: " + url);
+  },
+);
+try {
+  const beforeHello = bearoffEngine.hello({
+    supportedProtocolVersions: [1],
+    host: { name: "Real WASM bearoff test", version: "1" },
+  });
+  assert.ok(beforeHello.metadata.capabilities.analysis.methods.includes("load-bearoff"));
+  assert.equal(beforeHello.metadata.capabilities.analysis.bearoffDatabases.loaded, false);
+  assert.equal(
+    beforeHello.metadata.capabilities.analysis.quickProvenance.bearoff,
+    "gnubg-heuristic-1.08.003-no-database",
+  );
+
+  // Build a classic 6x6 two-sided bearoff cube decision:
+  // White has 2 checkers on point 1 (2-pt) and 1 on point 0 (1-pt); Black has 3 on point 22 (2-pt).
+  const bearoffBoard = {
+    points: Array.from({ length: 24 }, () => ({ white: 0, black: 0 })),
+    bar: { white: 0, black: 0 },
+    borneOff: { white: 12, black: 12 },
+  };
+  bearoffBoard.points[1].white = 2;
+  bearoffBoard.points[0].white = 1;
+  bearoffBoard.points[22].black = 3;
+  const bearoffCubeRequest = {
+    schemaVersion: 1,
+    position: {
+      revision: "bearoff:cube:1",
+      phase: "before-roll",
+      board: bearoffBoard,
+      playerOnRoll: "white",
+      dice: [],
+      cube: { value: 1, owner: null, state: "available", offeredBy: null },
+      match: { mode: "money", length: null, score: { white: 0, black: 0 }, crawford: "none" },
+      rules: { variation: "standard", jacoby: false, beavers: false, raccoons: false, automaticDoubles: 0 },
+    },
+    actor: "white",
+    role: "offer",
+    recordedAction: "double",
+    profile: "quick-0ply-v1",
+    timeMs: 5000,
+  };
+  const heuristicCube = bearoffEngine.analyzeCube(bearoffCubeRequest);
+  assert.equal(heuristicCube.provenance.bearoff, "gnubg-heuristic-1.08.003-no-database");
+
+  // Simulated HTTP/network outage must fail non-fatally and leave the engine usable for retry.
+  failFetch = true;
+  await assert.rejects(
+    () => bearoffEngine.loadBearoff({ schemaVersion: 1, database: "gnubg-os0-ts0-1.08.003" }),
+    (error) => error instanceof GnubgEngineError && error.bepError.code === "asset-load-failed" && !error.fatal,
+  );
+  failFetch = false;
+
+  // Tampered download must fail non-fatally with asset-load-failed and leave the engine usable.
+  tamperOneSided = true;
+  await assert.rejects(
+    () => bearoffEngine.loadBearoff({ schemaVersion: 1, database: "gnubg-os0-ts0-1.08.003" }),
+    (error) => error instanceof GnubgEngineError && error.bepError.code === "asset-load-failed" && !error.fatal,
+  );
+  tamperOneSided = false;
+
+  // Genuine download loads both DBs, updates provenance, and stays well inside the 128 MiB WASM ceiling.
+  const loaded = await bearoffEngine.loadBearoff({
+    schemaVersion: 1,
+    database: "gnubg-os0-ts0-1.08.003",
+  });
+  assert.equal(loaded.loaded, true);
+  assert.equal(loaded.metadata.capabilities.analysis.bearoffDatabases.loaded, true);
+  assert.equal(
+    loaded.metadata.capabilities.analysis.quickProvenance.bearoff,
+    "gnubg-os0-ts0-1.08.003",
+  );
+  assert.equal(
+    loaded.metadata.capabilities.analysis.deepProvenance.bearoff,
+    "gnubg-os0-ts0-1.08.003",
+  );
+  assert.ok(
+    loaded.metadata.runtime.wasmMemoryBytes <= loaded.metadata.runtime.wasmMemoryLimitBytes,
+    "WASM memory with bearoff DBs must remain within 128 MiB limit",
+  );
+
+  // Re-evaluating the same 6x6 bearoff position now uses the exact two-sided cubeful database.
+  const exactCube = bearoffEngine.analyzeCube(bearoffCubeRequest);
+  assert.equal(exactCube.provenance.bearoff, "gnubg-os0-ts0-1.08.003");
+  assert.ok(
+    Math.abs(exactCube.doubleTakeEquity - heuristicCube.doubleTakeEquity) > 1e-4 ||
+      Math.abs(exactCube.noDoubleEquity - heuristicCube.noDoubleEquity) > 1e-4,
+    "Exact two-sided bearoff DB should measurably change 6x6 cubeful bearoff evaluation vs heuristic",
+  );
+
+  const exactChecker = bearoffEngine.analyzeChecker(corpus.validHostMessages[0].payload);
+  assert.equal(exactChecker.provenance.bearoff, "gnubg-os0-ts0-1.08.003");
+
+  console.log(
+    `Real GNUbg WASM bearoff DB loading passed: os0+ts0 loaded (WASM memory ${loaded.metadata.runtime.wasmMemoryBytes} bytes), heuristic noDouble=${heuristicCube.noDoubleEquity.toFixed(4)} -> exact DB noDouble=${exactCube.noDoubleEquity.toFixed(4)}`,
+  );
+} finally {
+  bearoffEngine.dispose();
+}

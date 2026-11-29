@@ -4,11 +4,13 @@ import {
   isBepMethod,
   isRecord,
 } from "../protocol/validation";
-import type {
-  BepEngineError,
-  BepMethod,
-  BepRequestMessage,
-  BepRequestId,
+import {
+  BEP_RUNTIME_LIMITS,
+  type BepBearoffId,
+  type BepEngineError,
+  type BepMethod,
+  type BepRequestMessage,
+  type BepRequestId,
 } from "../protocol/types";
 import type {
   CapsuleToWorkerMessage,
@@ -78,6 +80,7 @@ export interface WorkerRuntimeHandlers {
     method: BepMethod,
     error: BepEngineError,
   ) => void;
+  readonly onBearoffPreloadFailed?: (error: BepEngineError) => void;
   readonly onFatal: (error: Error) => void;
 }
 
@@ -85,6 +88,7 @@ export class WorkerRuntime {
   private readonly workerAssetUrl: string;
   private readonly engineAssets: GnubgAssetUrls;
   private readonly handlers: WorkerRuntimeHandlers;
+  private readonly preloadBearoff?: BepBearoffId;
   private worker: Worker | null = null;
   private blobUrl: string | null = null;
   private startupAbortController: AbortController | null = null;
@@ -95,10 +99,12 @@ export class WorkerRuntime {
     workerAssetUrl: string,
     engineAssets: GnubgAssetUrls,
     handlers: WorkerRuntimeHandlers,
+    preloadBearoff?: BepBearoffId,
   ) {
     this.workerAssetUrl = workerAssetUrl;
     this.engineAssets = engineAssets;
     this.handlers = handlers;
+    this.preloadBearoff = preloadBearoff;
   }
 
   public async start(): Promise<void> {
@@ -147,6 +153,9 @@ export class WorkerRuntime {
           name: "backgammon-gnubg-engine",
         });
         this.worker = worker;
+        const readyTimeoutMs = this.preloadBearoff
+          ? WORKER_READY_TIMEOUT_MS + BEP_RUNTIME_LIMITS.maxTimeMs
+          : WORKER_READY_TIMEOUT_MS;
         const timeoutId = window.setTimeout(() => {
           cleanupStartupListeners();
           reject(
@@ -156,7 +165,7 @@ export class WorkerRuntime {
               true,
             ),
           );
-        }, WORKER_READY_TIMEOUT_MS);
+        }, readyTimeoutMs);
 
         const cleanupStartupListeners = () => {
           window.clearTimeout(timeoutId);
@@ -199,6 +208,11 @@ export class WorkerRuntime {
             worker.addEventListener("message", this.handleMessage);
             worker.addEventListener("error", this.handleError);
             worker.addEventListener("messageerror", this.handleMessageError);
+            if (isBepEngineError(event.data.bearoffPreloadError)) {
+              this.handlers.onBearoffPreloadFailed?.(
+                event.data.bearoffPreloadError,
+              );
+            }
             resolve();
             return;
           }
@@ -279,6 +293,7 @@ export class WorkerRuntime {
         const initializeMessage: CapsuleToWorkerMessage = {
           kind: "capsule.worker-initialize",
           assets: this.engineAssets,
+          ...(this.preloadBearoff ? { preloadBearoff: this.preloadBearoff } : {}),
         };
         try {
           worker.postMessage(initializeMessage);
@@ -435,6 +450,13 @@ export class WorkerRuntime {
           payload: request.payload,
         };
       case "analyze-cube":
+        return {
+          kind: "capsule.worker-request",
+          requestId: request.requestId,
+          method: request.method,
+          payload: request.payload,
+        };
+      case "load-bearoff":
         return {
           kind: "capsule.worker-request",
           requestId: request.requestId,

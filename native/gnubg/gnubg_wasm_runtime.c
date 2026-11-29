@@ -408,6 +408,7 @@ PrintError(const char *message)
     fprintf(stderr, "%s\n", message ? message : "GNUbg error");
 }
 
+#ifndef BGC_EXTERNAL_TEMP_FILE
 FILE *
 GetTemporaryFile(const char *nameTemplate, char **retName)
 {
@@ -417,6 +418,7 @@ GetTemporaryFile(const char *nameTemplate, char **retName)
     errno = ENOTSUP;
     return NULL;
 }
+#endif
 
 void
 output_initialize(void)

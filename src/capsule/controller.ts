@@ -5,15 +5,19 @@ import {
 } from "./workerRuntime";
 import {
   hasBepAnalysisCapability,
+  hasBepBearoffCapability,
   bepCheckerAnalysisMatchesRequest,
   bepCubeAnalysisMatchesRequest,
+  bepLoadBearoffMatchesRequest,
   isBepEngineToHostMessage,
   isBepHostToEngineMessage,
 } from "../protocol/validation";
 import {
+  BEP_GNUBG_BEAROFF_HEURISTIC_ID,
   BEP_PROTOCOL,
   BEP_RUNTIME_LIMITS,
   BEP_VERSION,
+  type BepBearoffId,
   type BepEngineError,
   type BepEngineMetadata,
   type BepEngineToHostMessage,
@@ -49,6 +53,8 @@ export class CapsuleController {
   private runtime: WorkerRuntime | null = null;
   private runtimePromise: Promise<WorkerRuntime> | null = null;
   private metadata: BepEngineMetadata | null = null;
+  private loadedBearoffDatabase: BepBearoffId | null = null;
+  private bearoffDowngradePending: BepEngineError | null = null;
   private readonly activeRequests = new Map<string, BepRequestMessage>();
   private readonly requestTimeouts = new Map<
     string,
@@ -137,8 +143,11 @@ export class CapsuleController {
   };
 
   private async handleRequest(request: BepRequestMessage): Promise<void> {
-    const analysisRequest = request.method === "analyze-checker" || request.method === "analyze-cube";
-    if (analysisRequest) {
+    const analysisRequest =
+      request.method === "analyze-checker" ||
+      request.method === "analyze-cube" ||
+      request.method === "load-bearoff";
+    if (request.method === "analyze-checker" || request.method === "analyze-cube") {
       if (!this.metadata || !hasBepAnalysisCapability(
         this.metadata, request.method, request.payload.profile,
       )) {
@@ -150,10 +159,23 @@ export class CapsuleController {
         });
         return;
       }
+    } else if (request.method === "load-bearoff") {
+      if (!this.metadata || !hasBepBearoffCapability(this.metadata)) {
+        this.postError(request.requestId, request.method, {
+          code: this.metadata ? "unsupported" : "not-ready",
+          message: this.metadata
+            ? "Optional bearoff databases are unavailable in this capsule"
+            : "Complete the engine handshake before loading bearoff databases",
+          retryable: false,
+        });
+        return;
+      }
     }
     if (request.method !== "hello" && [...this.activeRequests.values()].some((active) =>
       active.method !== "hello" && (analysisRequest ||
-        active.method === "analyze-checker" || active.method === "analyze-cube"))) {
+        active.method === "analyze-checker" ||
+        active.method === "analyze-cube" ||
+        active.method === "load-bearoff"))) {
       this.postError(request.requestId, request.method, {
         code: "busy",
         message: "Only one evaluation may run while analysis is active",
@@ -167,6 +189,17 @@ export class CapsuleController {
         message: "A request with this ID is already active",
         retryable: false,
       });
+      return;
+    }
+
+    if (
+      (request.method === "analyze-checker" ||
+        request.method === "analyze-cube") &&
+      this.bearoffDowngradePending
+    ) {
+      const downgradeError = this.bearoffDowngradePending;
+      this.bearoffDowngradePending = null;
+      this.postError(request.requestId, request.method, downgradeError);
       return;
     }
 
@@ -201,26 +234,37 @@ export class CapsuleController {
       return this.runtimePromise;
     }
     this.onStatusChange?.("initializing");
-    const runtime = new WorkerRuntime(this.workerAssetUrl, this.engineAssets, {
-      onResult: (requestId, method, payload) => {
-        if (this.runtime === runtime) {
-          this.handleWorkerResult(requestId, method, payload);
-        }
+    const preloadedBearoff = this.loadedBearoffDatabase ?? undefined;
+    const runtime = new WorkerRuntime(
+      this.workerAssetUrl,
+      this.engineAssets,
+      {
+        onResult: (requestId, method, payload) => {
+          if (this.runtime === runtime) {
+            this.handleWorkerResult(requestId, method, payload);
+          }
+        },
+        onError: (requestId, method, error) => {
+          if (
+            this.runtime === runtime &&
+            this.activeRequests.get(requestId)?.method === method &&
+            this.activeRequests.delete(requestId)
+          ) {
+            this.clearRequestTimeout(requestId);
+            this.postError(requestId, method, error);
+          }
+        },
+        onBearoffPreloadFailed: (error) => {
+          if (this.runtime === runtime) {
+            this.handleBearoffPreloadFailed(error);
+          }
+        },
+        onFatal: (error) => {
+          this.handleWorkerFatal(runtime, error);
+        },
       },
-      onError: (requestId, method, error) => {
-        if (
-          this.runtime === runtime &&
-          this.activeRequests.get(requestId)?.method === method &&
-          this.activeRequests.delete(requestId)
-        ) {
-          this.clearRequestTimeout(requestId);
-          this.postError(requestId, method, error);
-        }
-      },
-      onFatal: (error) => {
-        this.handleWorkerFatal(runtime, error);
-      },
-    });
+      preloadedBearoff,
+    );
     this.runtime = runtime;
     this.runtimePromise = runtime
       .start()
@@ -247,10 +291,95 @@ export class CapsuleController {
           this.runtime = null;
           this.runtimePromise = null;
           runtime.dispose();
+          if (preloadedBearoff) {
+            // Do not wedge subsequent requests in an endless preload failure loop.
+            const startupErr =
+              error instanceof WorkerRuntimeStartupError
+                ? error.bepError
+                : {
+                    code: "asset-load-failed" as const,
+                    message: "Bearoff database preload failed during worker startup",
+                    retryable: true,
+                  };
+            const downgradedError: BepEngineError = {
+              ...startupErr,
+              details: { ...(startupErr.details ?? {}), bearoffDowngraded: true },
+            };
+            const notifiedWaitingAnalysis = [...this.activeRequests.values()].some(
+              (req) =>
+                req.method === "analyze-checker" || req.method === "analyze-cube",
+            );
+            this.resetMetadataBearoffToHeuristic();
+            if (!notifiedWaitingAnalysis) {
+              this.bearoffDowngradePending = downgradedError;
+            }
+          }
         }
         throw error;
       });
     return this.runtimePromise;
+  }
+
+  private resetMetadataBearoffToHeuristic(): void {
+    this.loadedBearoffDatabase = null;
+    const analysis = this.metadata?.capabilities.analysis;
+    if (!this.metadata || !analysis) {
+      return;
+    }
+    this.metadata = {
+      ...this.metadata,
+      capabilities: {
+        ...this.metadata.capabilities,
+        analysis: {
+          ...analysis,
+          ...(analysis.quickProvenance
+            ? {
+                quickProvenance: {
+                  ...analysis.quickProvenance,
+                  bearoff: BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+                },
+              }
+            : {}),
+          ...(analysis.deepProvenance
+            ? {
+                deepProvenance: {
+                  ...analysis.deepProvenance,
+                  bearoff: BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+                },
+              }
+            : {}),
+          ...(analysis.bearoffDatabases
+            ? {
+                bearoffDatabases: {
+                  ...analysis.bearoffDatabases,
+                  loaded: false,
+                },
+              }
+            : {}),
+        },
+      },
+    };
+  }
+
+  private handleBearoffPreloadFailed(error: BepEngineError): void {
+    const downgradeError: BepEngineError = {
+      ...error,
+      details: { ...(error.details ?? {}), bearoffDowngraded: true },
+    };
+    this.resetMetadataBearoffToHeuristic();
+    let notifiedAnalysis = false;
+    for (const [requestId, request] of [...this.activeRequests]) {
+      if (
+        request.method === "analyze-checker" ||
+        request.method === "analyze-cube"
+      ) {
+        notifiedAnalysis = true;
+        this.clearRequestTimeout(requestId);
+        this.activeRequests.delete(requestId);
+        this.postError(requestId, request.method, downgradeError);
+      }
+    }
+    this.bearoffDowngradePending = notifiedAnalysis ? null : downgradeError;
   }
 
   private cancelRequest(requestId: string): void {
@@ -308,17 +437,42 @@ export class CapsuleController {
       !this.resultMatchesRequest(activeRequest, candidate)
     ) {
       this.activeRequests.delete(requestId);
+      const invalidMessage = "Engine produced an invalid or uncorrelated result";
       this.postError(requestId, method, {
         code: "internal-error",
-        message: "Engine produced an invalid or uncorrelated result",
+        message: invalidMessage,
         retryable: false,
       });
+      if (method === "load-bearoff" && this.runtime) {
+        // The worker may have mutated process-wide bearoff state while metadata stayed heuristic.
+        const staleRuntime = this.runtime;
+        this.runtime = null;
+        this.runtimePromise = null;
+        staleRuntime.dispose();
+        for (const [activeId, activeReq] of this.activeRequests) {
+          this.clearRequestTimeout(activeId);
+          this.postError(activeId, activeReq.method, {
+            code: "engine-crash",
+            message: "Engine runtime reset after an invalid bearoff load result",
+            retryable: true,
+          });
+        }
+        this.activeRequests.clear();
+        this.onStatusChange?.("failed", invalidMessage);
+      }
       return;
     }
 
     this.activeRequests.delete(requestId);
-    if (candidate.kind === "bep.result" && candidate.method === "hello") {
+    if (
+      candidate.kind === "bep.result" &&
+      (candidate.method === "hello" || candidate.method === "load-bearoff")
+    ) {
       this.metadata = candidate.payload.metadata;
+      this.bearoffDowngradePending = null;
+      if (candidate.method === "load-bearoff") {
+        this.loadedBearoffDatabase = candidate.payload.database;
+      }
     }
     this.port?.postMessage(candidate);
   }
@@ -371,16 +525,34 @@ export class CapsuleController {
       );
     }
     if (request.method === "analyze-checker" && result.method === "analyze-checker") {
+      const expectedProvenance =
+        request.payload.profile === "deep-2ply-v1"
+          ? this.metadata?.capabilities.analysis?.deepProvenance
+          : this.metadata?.capabilities.analysis?.quickProvenance;
       return bepCheckerAnalysisMatchesRequest(request.payload, result.payload) &&
         result.payload.provenance.engineId === this.metadata?.engineId &&
         result.payload.provenance.engineVersion === this.metadata?.version &&
-        result.payload.provenance.buildId === this.metadata?.buildId;
+        result.payload.provenance.buildId === this.metadata?.buildId &&
+        (!expectedProvenance ||
+          result.payload.provenance.bearoff === expectedProvenance.bearoff);
     }
     if (request.method === "analyze-cube" && result.method === "analyze-cube") {
+      const expectedProvenance =
+        request.payload.profile === "deep-2ply-v1"
+          ? this.metadata?.capabilities.analysis?.deepProvenance
+          : this.metadata?.capabilities.analysis?.quickProvenance;
       return bepCubeAnalysisMatchesRequest(request.payload, result.payload) &&
         result.payload.provenance.engineId === this.metadata?.engineId &&
         result.payload.provenance.engineVersion === this.metadata?.version &&
-        result.payload.provenance.buildId === this.metadata?.buildId;
+        result.payload.provenance.buildId === this.metadata?.buildId &&
+        (!expectedProvenance ||
+          result.payload.provenance.bearoff === expectedProvenance.bearoff);
+    }
+    if (request.method === "load-bearoff" && result.method === "load-bearoff") {
+      return bepLoadBearoffMatchesRequest(request.payload, result.payload) &&
+        result.payload.metadata.engineId === this.metadata?.engineId &&
+        result.payload.metadata.version === this.metadata?.version &&
+        result.payload.metadata.buildId === this.metadata?.buildId;
     }
     return false;
   }
@@ -411,8 +583,13 @@ export class CapsuleController {
     if (request.method === "hello") {
       return;
     }
-    const timeMs = request.method === "analyze-checker" || request.method === "analyze-cube"
-      ? request.payload.timeMs : request.payload.settings.limits.timeMs;
+    const timeMs =
+      request.method === "load-bearoff"
+        ? BEP_RUNTIME_LIMITS.maxTimeMs
+        : request.method === "analyze-checker" ||
+            request.method === "analyze-cube"
+          ? request.payload.timeMs
+          : request.payload.settings.limits.timeMs;
     if (timeMs === undefined) {
       return;
     }

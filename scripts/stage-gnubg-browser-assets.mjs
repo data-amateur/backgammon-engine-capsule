@@ -46,6 +46,10 @@ const payloadFiles = [
   "gnubg-wasm.wasm",
   "gnubg-wasm.data",
 ];
+const optionalBearoffFiles = [
+  "gnubg_os0.bd",
+  "gnubg_ts0.bd",
+];
 const sourceArchiveName = "backgammon-engine-capsule-source.tar.gz";
 const sourceInfoName = "source-bundle-info.json";
 const sourceArchiveFile = path.join(sourceBuildRoot, sourceArchiveName);
@@ -111,6 +115,12 @@ for (const fileName of engineFiles) {
   requireRegularFile(
     path.join(wasmBuildRoot, fileName),
     "Real GNUbg WebAssembly build artifact",
+  );
+}
+for (const fileName of optionalBearoffFiles) {
+  requireRegularFile(
+    path.join(wasmBuildRoot, fileName),
+    "Optional GNUbg bearoff database artifact",
   );
 }
 requireRegularFile(sourceArchiveFile, "Corresponding-source archive");
@@ -179,6 +189,28 @@ for (const fileName of engineFiles) {
 }
 const contentVersion = `sha256-${contentDigest.digest("hex")}`;
 const publicBase = `/engines/${contentVersion}/`;
+const bearoffDigest = createHash("sha256");
+for (const fileName of optionalBearoffFiles) {
+  bearoffDigest.update(fileName, "utf8");
+  bearoffDigest.update("\0", "utf8");
+  bearoffDigest.update(readFileSync(path.join(wasmBuildRoot, fileName)));
+  bearoffDigest.update("\0", "utf8");
+}
+const bearoffContentVersion = `sha256-${bearoffDigest.digest("hex")}`;
+const bearoffPublicBase = `/bearoff/${bearoffContentVersion}/`;
+const bearoffOsMeta = buildInfo.optionalBearoff?.oneSided;
+const bearoffTsMeta = buildInfo.optionalBearoff?.twoSided;
+if (
+  buildInfo.optionalBearoff?.id !== "gnubg-os0-ts0-1.08.003" ||
+  !bearoffOsMeta ||
+  !bearoffTsMeta ||
+  bearoffOsMeta.size !== statSync(path.join(wasmBuildRoot, "gnubg_os0.bd")).size ||
+  bearoffOsMeta.sha256 !== sha256File(path.join(wasmBuildRoot, "gnubg_os0.bd")) ||
+  bearoffTsMeta.size !== statSync(path.join(wasmBuildRoot, "gnubg_ts0.bd")).size ||
+  bearoffTsMeta.sha256 !== sha256File(path.join(wasmBuildRoot, "gnubg_ts0.bd"))
+) {
+  throw new Error("Optional GNUbg bearoff databases do not match build-info.json");
+}
 const sourceVersion = `sha256-${sourceInfo.archiveSha256}`;
 const sourcePublicBase = `/sources/${sourceVersion}/`;
 const sourcePublicPath = `sources/${sourceVersion}/${sourceArchiveName}`;
@@ -256,6 +288,13 @@ for (const fileName of engineFiles) {
       : "engine-notice",
   );
 }
+for (const fileName of optionalBearoffFiles) {
+  stageFile(
+    path.join(wasmBuildRoot, fileName),
+    `bearoff/${bearoffContentVersion}/${fileName}`,
+    "optional-bearoff-database",
+  );
+}
 stageFile(
   sourceArchiveFile,
   sourcePublicPath,
@@ -306,6 +345,26 @@ writeFileSync(
       abiVersion: buildInfo.abiVersion,
       contentVersion,
       publicBase,
+      bearoffDatabases: {
+        id: "gnubg-os0-ts0-1.08.003",
+        contentVersion: bearoffContentVersion,
+        publicBase: bearoffPublicBase,
+        oneSided: {
+          path: `bearoff/${bearoffContentVersion}/gnubg_os0.bd`,
+          size: bearoffOsMeta.size,
+          gzipSize: bearoffOsMeta.gzipSize,
+          sha256: bearoffOsMeta.sha256,
+        },
+        twoSided: {
+          path: `bearoff/${bearoffContentVersion}/gnubg_ts0.bd`,
+          size: bearoffTsMeta.size,
+          gzipSize: bearoffTsMeta.gzipSize,
+          sha256: bearoffTsMeta.sha256,
+        },
+        approximateDownloadBytes: bearoffOsMeta.size + bearoffTsMeta.size,
+        approximateTransferBytes:
+          bearoffOsMeta.gzipSize + bearoffTsMeta.gzipSize,
+      },
       buildId,
       sourceUrl,
       sourceBundle: {

@@ -1,13 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import type {
+  BepBearoffId,
   BepEngineError,
   BepMethod,
   BepRequestMessage,
   BepEngineMetadata,
   BepAnalyzeCheckerResult,
 } from "../../src/protocol/types";
-import { BEP_PROTOCOL, BEP_VERSION } from "../../src/protocol/types";
+import {
+  BEP_ANALYSIS_SCHEMA_VERSION,
+  BEP_GNUBG_BEAROFF_DATABASE_ID,
+  BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+  BEP_PROTOCOL,
+  BEP_VERSION,
+} from "../../src/protocol/types";
 import type { GnubgAssetUrls } from "../../src/worker/gnubgEngine";
 import { GNUBG_ENGINE_METADATA } from "../../src/worker/gnubgEngine";
 import { createChooseRequest } from "./fixtures";
@@ -23,11 +30,13 @@ interface RuntimeHandlersDouble {
     method: BepMethod,
     error: BepEngineError,
   ) => void;
+  readonly onBearoffPreloadFailed?: (error: BepEngineError) => void;
   readonly onFatal: (error: Error) => void;
 }
 
 interface RuntimeDouble {
   readonly handlers: RuntimeHandlersDouble;
+  readonly preloadBearoff?: BepBearoffId;
   readonly start: () => Promise<void>;
   readonly request: (request: BepRequestMessage) => void;
   readonly cancel: (requestId: string) => void;
@@ -57,6 +66,7 @@ vi.mock("../../src/capsule/workerRuntime", () => ({
       _workerAssetUrl: string,
       _engineAssets: GnubgAssetUrls,
       public readonly handlers: RuntimeHandlersDouble,
+      public readonly preloadBearoff?: BepBearoffId,
     ) {
       runtimeHarness.instances.push(this);
     }
@@ -726,5 +736,518 @@ describe("CapsuleController", () => {
     expect(runtime.request).not.toHaveBeenCalled();
     expect(runtime.dispose).toHaveBeenCalledOnce();
     expect(received).toEqual([]);
+  });
+
+  it("gates load-bearoff before hello and when unsupported", async () => {
+    const connection = connectController();
+    const loadMessage = (requestId: string): BepRequestMessage<"load-bearoff"> => ({
+      protocol: BEP_PROTOCOL,
+      version: BEP_VERSION,
+      sessionNonce: NONCE,
+      kind: "bep.request",
+      requestId,
+      method: "load-bearoff",
+      payload: {
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      },
+    });
+
+    // Rejects load-bearoff before hello.
+    const beforeHello = loadMessage("request:bearoff:before");
+    connection.hostPort.postMessage(beforeHello);
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({
+          requestId: beforeHello.requestId,
+          error: expect.objectContaining({ code: "not-ready" }),
+        }),
+      ),
+    );
+
+    // Rejects load-bearoff when capsule metadata omits bearoffDatabases.
+    await completeHello(connection, GNUBG_ENGINE_METADATA);
+    const unsupported = loadMessage("request:bearoff:unsupported");
+    connection.hostPort.postMessage(unsupported);
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({
+          requestId: unsupported.requestId,
+          error: expect.objectContaining({ code: "unsupported" }),
+        }),
+      ),
+    );
+  });
+
+  it("serializes load-bearoff, refreshes metadata, enforces provenance, and preserves DB across worker restarts", async () => {
+    const conn2 = connectController();
+    const loadMessage = (requestId: string): BepRequestMessage<"load-bearoff"> => ({
+      protocol: BEP_PROTOCOL,
+      version: BEP_VERSION,
+      sessionNonce: NONCE,
+      kind: "bep.request",
+      requestId,
+      method: "load-bearoff",
+      payload: {
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      },
+    });
+    const makeBearoffMeta = (loaded: boolean): BepEngineMetadata => {
+      const baseResult = analysisResult();
+      const bearoff = loaded
+        ? BEP_GNUBG_BEAROFF_DATABASE_ID
+        : BEP_GNUBG_BEAROFF_HEURISTIC_ID;
+      return {
+        ...GNUBG_ENGINE_METADATA,
+        capabilities: {
+          ...GNUBG_ENGINE_METADATA.capabilities,
+          analysis: {
+            ...GNUBG_ENGINE_METADATA.capabilities.analysis!,
+            methods: ["analyze-checker", "analyze-cube", "load-bearoff"],
+            quickProvenance: { ...baseResult.provenance, bearoff },
+            bearoffDatabases: {
+              id: BEP_GNUBG_BEAROFF_DATABASE_ID,
+              loaded,
+              approximateDownloadBytes: 8_296_036,
+              approximateTransferBytes: 6_806_598,
+              oneSidedSha256: "a".repeat(64),
+              twoSidedSha256: "b".repeat(64),
+            },
+          },
+        },
+      };
+    };
+    const runtime1 = await completeHello(conn2, makeBearoffMeta(false));
+    expect(runtime1.preloadBearoff).toBeUndefined();
+
+    // Serializes concurrent computation while load-bearoff is in flight.
+    const loadReq = loadMessage("request:bearoff:load");
+    conn2.hostPort.postMessage(loadReq);
+    await vi.waitFor(() => expect(runtime1.request).toHaveBeenCalledWith(loadReq));
+    const concurrentChoose = createChooseMessage("request:choose:busy");
+    conn2.hostPort.postMessage(concurrentChoose);
+    await vi.waitFor(() =>
+      expect(conn2.received).toContainEqual(
+        expect.objectContaining({
+          requestId: concurrentChoose.requestId,
+          error: expect.objectContaining({ code: "busy" }),
+        }),
+      ),
+    );
+
+    // Rejects uncorrelated load-bearoff result (mismatched buildId) and resets runtime.
+    const validLoadReq = loadMessage("request:bearoff:valid");
+    runtime1.handlers.onResult(loadReq.requestId, "load-bearoff", {
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      loaded: true,
+      elapsedMs: 12,
+      metadata: { ...makeBearoffMeta(true), buildId: "wrong-build" },
+    });
+    await vi.waitFor(() =>
+      expect(conn2.received).toContainEqual(
+        expect.objectContaining({
+          requestId: loadReq.requestId,
+          error: expect.objectContaining({ code: "internal-error" }),
+        }),
+      ),
+    );
+    expect(runtime1.dispose).toHaveBeenCalledOnce();
+
+    // Valid load-bearoff on a clean runtime refreshes metadata and arms preloadBearoff.
+    conn2.hostPort.postMessage(validLoadReq);
+    const runtime2 = await getRuntime(1);
+    expect(runtime2.preloadBearoff).toBeUndefined();
+    await vi.waitFor(() => expect(runtime2.request).toHaveBeenCalledWith(validLoadReq));
+    runtime2.handlers.onResult(validLoadReq.requestId, "load-bearoff", {
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      loaded: true,
+      elapsedMs: 25,
+      metadata: makeBearoffMeta(true),
+    });
+    await vi.waitFor(() =>
+      expect(conn2.received).toContainEqual(
+        expect.objectContaining({
+          kind: "bep.result",
+          requestId: validLoadReq.requestId,
+        }),
+      ),
+    );
+
+    // Crash the active worker runtime; the replacement runtime must preload bearoff DBs.
+    runtime2.handlers.onFatal(new Error("simulated crash"));
+    const afterCrash = createAnalysisMessage("request:after-crash");
+    conn2.hostPort.postMessage(afterCrash);
+    const runtime3 = await getRuntime(2);
+    expect(runtime3).not.toBe(runtime2);
+    expect(runtime3.preloadBearoff).toBe(BEP_GNUBG_BEAROFF_DATABASE_ID);
+    await vi.waitFor(() => expect(runtime3.request).toHaveBeenCalledWith(afterCrash));
+
+    // Heuristic provenance result must be rejected now that controller metadata expects DB provenance.
+    runtime3.handlers.onResult(afterCrash.requestId, "analyze-checker", analysisResult());
+    await vi.waitFor(() =>
+      expect(conn2.received).toContainEqual(
+        expect.objectContaining({
+          requestId: afterCrash.requestId,
+          error: expect.objectContaining({ code: "internal-error" }),
+        }),
+      ),
+    );
+
+    // Matching bearoff DB provenance result succeeds.
+    const dbAnalysis = createAnalysisMessage("request:db-analysis");
+    conn2.hostPort.postMessage(dbAnalysis);
+    await vi.waitFor(() => expect(runtime3.request).toHaveBeenCalledWith(dbAnalysis));
+    const dbResult = analysisResult();
+    runtime3.handlers.onResult(dbAnalysis.requestId, "analyze-checker", {
+      ...dbResult,
+      provenance: {
+        ...dbResult.provenance,
+        bearoff: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      },
+    });
+    await vi.waitFor(() =>
+      expect(conn2.received).toContainEqual(
+        expect.objectContaining({
+          kind: "bep.result",
+          requestId: dbAnalysis.requestId,
+        }),
+      ),
+    );
+  });
+
+  it("recovers to heuristic mode when a replacement worker's bearoff preload fails non-fatally", async () => {
+    const connection = connectController();
+    const makeBearoffMeta = (loaded: boolean): BepEngineMetadata => {
+      const baseResult = analysisResult();
+      const bearoff = loaded
+        ? BEP_GNUBG_BEAROFF_DATABASE_ID
+        : BEP_GNUBG_BEAROFF_HEURISTIC_ID;
+      return {
+        ...GNUBG_ENGINE_METADATA,
+        capabilities: {
+          ...GNUBG_ENGINE_METADATA.capabilities,
+          analysis: {
+            ...GNUBG_ENGINE_METADATA.capabilities.analysis!,
+            methods: ["analyze-checker", "analyze-cube", "load-bearoff"],
+            quickProvenance: { ...baseResult.provenance, bearoff },
+            bearoffDatabases: {
+              id: BEP_GNUBG_BEAROFF_DATABASE_ID,
+              loaded,
+              approximateDownloadBytes: 8_296_036,
+              approximateTransferBytes: 6_806_598,
+              oneSidedSha256: "a".repeat(64),
+              twoSidedSha256: "b".repeat(64),
+            },
+          },
+        },
+      };
+    };
+    const runtime1 = await completeHello(connection, makeBearoffMeta(false));
+
+    // Load bearoff DBs so the controller arms preloadBearoff.
+    const loadReq: BepRequestMessage<"load-bearoff"> = {
+      protocol: BEP_PROTOCOL,
+      version: BEP_VERSION,
+      sessionNonce: NONCE,
+      kind: "bep.request",
+      requestId: "request:bearoff:ok",
+      method: "load-bearoff",
+      payload: {
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      },
+    };
+    connection.hostPort.postMessage(loadReq);
+    await vi.waitFor(() => expect(runtime1.request).toHaveBeenCalledWith(loadReq));
+    runtime1.handlers.onResult(loadReq.requestId, "load-bearoff", {
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      loaded: true,
+      elapsedMs: 10,
+      metadata: makeBearoffMeta(true),
+    });
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: loadReq.requestId }),
+      ),
+    );
+
+    // Crash the runtime and simulate a replacement worker whose bearoff preload fails offline.
+    runtime1.handlers.onFatal(new Error("crash"));
+    const startup = createDeferred();
+    runtimeHarness.startFactory = () => startup.promise;
+
+    const triggeredAnalysis = createAnalysisMessage("request:trigger-preload-fail");
+    connection.hostPort.postMessage(triggeredAnalysis);
+    const runtime2 = await getRuntime(1);
+    expect(runtime2.preloadBearoff).toBe(BEP_GNUBG_BEAROFF_DATABASE_ID);
+
+    runtime2.handlers.onBearoffPreloadFailed?.({
+      code: "asset-load-failed",
+      message: "Could not download GNUbg bearoff databases",
+      retryable: true,
+    });
+    startup.resolve();
+
+    // Only the triggering analysis fails retryably; the worker stays alive in heuristic mode.
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({
+          kind: "bep.error",
+          requestId: triggeredAnalysis.requestId,
+          error: expect.objectContaining({
+            code: "asset-load-failed",
+            retryable: true,
+            details: { bearoffDowngraded: true },
+          }),
+        }),
+      ),
+    );
+    expect(runtime2.request).not.toHaveBeenCalledWith(triggeredAnalysis);
+    expect(runtime2.dispose).not.toHaveBeenCalled();
+
+    // Subsequent gameplay AND heuristic analysis both succeed on the same healthy worker!
+    const chooseReq = createChooseMessage("request:choose-after-fallback");
+    connection.hostPort.postMessage(chooseReq);
+    await vi.waitFor(() => expect(runtime2.request).toHaveBeenCalledWith(chooseReq));
+    runtime2.handlers.onResult(chooseReq.requestId, "choose-turn", {
+      positionRevision: chooseReq.payload.position.revision,
+      chosenTurnId: "turn:first",
+      stats: { elapsedMs: 1, completed: true },
+    });
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: chooseReq.requestId }),
+      ),
+    );
+
+    const heuristicAnalysis = createAnalysisMessage("request:heuristic-after-fallback");
+    connection.hostPort.postMessage(heuristicAnalysis);
+    await vi.waitFor(() => expect(runtime2.request).toHaveBeenCalledWith(heuristicAnalysis));
+    runtime2.handlers.onResult(heuristicAnalysis.requestId, "analyze-checker", analysisResult());
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: heuristicAnalysis.requestId }),
+      ),
+    );
+  });
+
+  it("defers bearoff downgrade notification until the next analysis when gameplay triggers a failed preload", async () => {
+    const connection = connectController();
+    const baseResult = analysisResult();
+    const makeBearoffMeta = (loaded: boolean): BepEngineMetadata => ({
+      ...GNUBG_ENGINE_METADATA,
+      capabilities: {
+        ...GNUBG_ENGINE_METADATA.capabilities,
+        analysis: {
+          ...GNUBG_ENGINE_METADATA.capabilities.analysis!,
+          methods: ["analyze-checker", "analyze-cube", "load-bearoff"],
+          quickProvenance: {
+            ...baseResult.provenance,
+            bearoff: loaded
+              ? BEP_GNUBG_BEAROFF_DATABASE_ID
+              : BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+          },
+          bearoffDatabases: {
+            id: BEP_GNUBG_BEAROFF_DATABASE_ID,
+            loaded,
+            approximateDownloadBytes: 8_296_036,
+            oneSidedSha256: "a".repeat(64),
+            twoSidedSha256: "b".repeat(64),
+          },
+        },
+      },
+    });
+    const runtime1 = await completeHello(connection, makeBearoffMeta(false));
+    const loadReq: BepRequestMessage<"load-bearoff"> = {
+      protocol: BEP_PROTOCOL,
+      version: BEP_VERSION,
+      sessionNonce: NONCE,
+      kind: "bep.request",
+      requestId: "request:bearoff:mixed",
+      method: "load-bearoff",
+      payload: {
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      },
+    };
+    connection.hostPort.postMessage(loadReq);
+    await vi.waitFor(() => expect(runtime1.request).toHaveBeenCalledWith(loadReq));
+    runtime1.handlers.onResult(loadReq.requestId, "load-bearoff", {
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      loaded: true,
+      elapsedMs: 10,
+      metadata: makeBearoffMeta(true),
+    });
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: loadReq.requestId }),
+      ),
+    );
+
+    // Gameplay triggers replacement worker startup; preload fails non-fatally.
+    runtime1.handlers.onFatal(new Error("crash"));
+    const startup = createDeferred();
+    runtimeHarness.startFactory = () => startup.promise;
+
+    const chooseTrigger = createChooseMessage("request:choose-trigger");
+    connection.hostPort.postMessage(chooseTrigger);
+    const runtime2 = await getRuntime(1);
+    runtime2.handlers.onBearoffPreloadFailed?.({
+      code: "asset-load-failed",
+      message: "offline",
+      retryable: true,
+    });
+    startup.resolve();
+    await vi.waitFor(() => expect(runtime2.request).toHaveBeenCalledWith(chooseTrigger));
+    runtime2.handlers.onResult(chooseTrigger.requestId, "choose-turn", {
+      positionRevision: chooseTrigger.payload.position.revision,
+      chosenTurnId: "turn:first",
+      stats: { elapsedMs: 1, completed: true },
+    });
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: chooseTrigger.requestId }),
+      ),
+    );
+
+    // First subsequent analysis gets the deferred downgrade error before dispatch,
+    // instead of returning heuristic provenance behind the host's back.
+    const nextAnalysis = createAnalysisMessage("request:deferred-downgrade");
+    connection.hostPort.postMessage(nextAnalysis);
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({
+          kind: "bep.error",
+          requestId: nextAnalysis.requestId,
+          error: expect.objectContaining({
+            code: "asset-load-failed",
+            retryable: true,
+            details: { bearoffDowngraded: true },
+          }),
+        }),
+      ),
+    );
+    expect(runtime2.request).not.toHaveBeenCalledWith(nextAnalysis);
+
+    // After hello refreshes metadata, analysis runs in heuristic mode without stale downgrade error.
+    const helloRefresh = createHelloMessage("request:hello:refresh");
+    connection.hostPort.postMessage(helloRefresh);
+    await vi.waitFor(() => expect(runtime2.request).toHaveBeenCalledWith(helloRefresh));
+    runtime2.handlers.onResult(helloRefresh.requestId, "hello", {
+      selectedProtocolVersion: 1,
+      metadata: makeBearoffMeta(false),
+    });
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: helloRefresh.requestId }),
+      ),
+    );
+    const resumedAnalysis = createAnalysisMessage("request:heuristic-resumed");
+    connection.hostPort.postMessage(resumedAnalysis);
+    await vi.waitFor(() => expect(runtime2.request).toHaveBeenCalledWith(resumedAnalysis));
+    runtime2.handlers.onResult(resumedAnalysis.requestId, "analyze-checker", analysisResult());
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: resumedAnalysis.requestId }),
+      ),
+    );
+  });
+
+  it("clears preloadBearoff after a startup timeout so later requests boot heuristic cleanly", async () => {
+    const connection = connectController();
+    const baseResult = analysisResult();
+    const makeBearoffMeta = (loaded: boolean): BepEngineMetadata => ({
+      ...GNUBG_ENGINE_METADATA,
+      capabilities: {
+        ...GNUBG_ENGINE_METADATA.capabilities,
+        analysis: {
+          ...GNUBG_ENGINE_METADATA.capabilities.analysis!,
+          methods: ["analyze-checker", "analyze-cube", "load-bearoff"],
+          quickProvenance: {
+            ...baseResult.provenance,
+            bearoff: loaded
+              ? BEP_GNUBG_BEAROFF_DATABASE_ID
+              : BEP_GNUBG_BEAROFF_HEURISTIC_ID,
+          },
+          bearoffDatabases: {
+            id: BEP_GNUBG_BEAROFF_DATABASE_ID,
+            loaded,
+            approximateDownloadBytes: 8_296_036,
+            oneSidedSha256: "a".repeat(64),
+            twoSidedSha256: "b".repeat(64),
+          },
+        },
+      },
+    });
+    const runtime1 = await completeHello(connection, makeBearoffMeta(false));
+    const loadReq: BepRequestMessage<"load-bearoff"> = {
+      protocol: BEP_PROTOCOL,
+      version: BEP_VERSION,
+      sessionNonce: NONCE,
+      kind: "bep.request",
+      requestId: "request:bearoff:arm",
+      method: "load-bearoff",
+      payload: {
+        schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+        database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      },
+    };
+    connection.hostPort.postMessage(loadReq);
+    await vi.waitFor(() => expect(runtime1.request).toHaveBeenCalledWith(loadReq));
+    runtime1.handlers.onResult(loadReq.requestId, "load-bearoff", {
+      schemaVersion: BEP_ANALYSIS_SCHEMA_VERSION,
+      database: BEP_GNUBG_BEAROFF_DATABASE_ID,
+      loaded: true,
+      elapsedMs: 10,
+      metadata: makeBearoffMeta(true),
+    });
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: loadReq.requestId }),
+      ),
+    );
+
+    // Crash runtime and fail the replacement preload startup with timeout.
+    runtime1.handlers.onFatal(new Error("crash"));
+    runtimeHarness.startFactory = () =>
+      Promise.reject(
+        new WorkerRuntimeStartupError({
+          code: "timeout",
+          message: "Timed out initializing the capsule Worker",
+          retryable: true,
+        }),
+      );
+    const timedOutReq = createAnalysisMessage("request:preload-timeout");
+    connection.hostPort.postMessage(timedOutReq);
+    const runtime2 = await getRuntime(1);
+    expect(runtime2.preloadBearoff).toBe(BEP_GNUBG_BEAROFF_DATABASE_ID);
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({
+          kind: "bep.error",
+          requestId: timedOutReq.requestId,
+          error: expect.objectContaining({ code: "timeout", retryable: true }),
+        }),
+      ),
+    );
+
+    // Next request must start cleanly without preloadBearoff and accept heuristic results.
+    runtimeHarness.startFactory = () => Promise.resolve();
+    const recoveryReq = createAnalysisMessage("request:after-preload-timeout");
+    connection.hostPort.postMessage(recoveryReq);
+    const runtime3 = await getRuntime(2);
+    expect(runtime3.preloadBearoff).toBeUndefined();
+    await vi.waitFor(() => expect(runtime3.request).toHaveBeenCalledWith(recoveryReq));
+    runtime3.handlers.onResult(recoveryReq.requestId, "analyze-checker", analysisResult());
+    await vi.waitFor(() =>
+      expect(connection.received).toContainEqual(
+        expect.objectContaining({ kind: "bep.result", requestId: recoveryReq.requestId }),
+      ),
+    );
   });
 });

@@ -217,6 +217,10 @@ run(
   process.execPath,
   [path.join(repositoryRoot, "scripts/generate-gnubg-met.mjs")],
 );
+run(
+  process.execPath,
+  [path.join(repositoryRoot, "scripts/generate-gnubg-bearoff.mjs")],
+);
 
 const preparedSource = JSON.parse(
   readFileSync(
@@ -230,6 +234,11 @@ const generatedMatchEquity = path.join(
 );
 if (!existsSync(generatedMatchEquity)) {
   throw new Error("The generated embedded match-equity include is missing");
+}
+const generatedBearoffOs = path.join(generatedRoot, "gnubg_os0.bd");
+const generatedBearoffTs = path.join(generatedRoot, "gnubg_ts0.bd");
+if (!existsSync(generatedBearoffOs) || !existsSync(generatedBearoffTs)) {
+  throw new Error("The generated GNUbg bearoff database files are missing");
 }
 
 rmSync(buildRoot, { recursive: true, force: true });
@@ -341,6 +350,7 @@ const exportedFunctions = [
   "_bgc_wasm_alloc",
   "_bgc_wasm_free",
   "_bgc_wasm_init",
+  "_bgc_wasm_load_bearoff",
   "_bgc_wasm_choose_turn",
   "_bgc_wasm_decide_cube",
   "_bgc_wasm_reset",
@@ -367,7 +377,7 @@ const linkFlags = [
   "-sEMIT_EMSCRIPTEN_LICENSE=1",
   "-sERROR_ON_UNDEFINED_SYMBOLS=1",
   "-sINCOMING_MODULE_JS_API=[\"locateFile\"]",
-  "-sEXPORTED_RUNTIME_METHODS=[\"HEAPU8\"]",
+  "-sEXPORTED_RUNTIME_METHODS=[\"HEAPU8\",\"FS\"]",
   `-sEXPORTED_FUNCTIONS=${JSON.stringify(exportedFunctions)}`,
   "--preload-file",
   `${path.relative(buildRoot, weightsFile)}@/gnubg/gnubg.weights`,
@@ -395,6 +405,12 @@ if (!/Copyright [0-9]+ The Emscripten Authors/u.test(moduleSource)) {
 }
 
 const artifacts = outputFiles.map(artifact);
+const optionalBearoffOs = path.join(buildRoot, "gnubg_os0.bd");
+const optionalBearoffTs = path.join(buildRoot, "gnubg_ts0.bd");
+copyFileSync(generatedBearoffOs, optionalBearoffOs);
+copyFileSync(generatedBearoffTs, optionalBearoffTs);
+const optionalBearoffOneSided = artifact(optionalBearoffOs);
+const optionalBearoffTwoSided = artifact(optionalBearoffTs);
 const runtimeNotices = runtimeNoticeCopies.map((notice) =>
   artifact(notice.output)
 );
@@ -478,6 +494,14 @@ writeFileSync(
         },
       },
       artifacts,
+      optionalBearoff: {
+        id: "gnubg-os0-ts0-1.08.003",
+        oneSided: optionalBearoffOneSided,
+        twoSided: optionalBearoffTwoSided,
+        totalSize: optionalBearoffOneSided.size + optionalBearoffTwoSided.size,
+        totalGzipSize:
+          optionalBearoffOneSided.gzipSize + optionalBearoffTwoSided.gzipSize,
+      },
       runtimeNotices,
       payload: {
         size: payloadSize,
